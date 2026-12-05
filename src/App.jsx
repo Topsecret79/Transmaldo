@@ -538,6 +538,8 @@ import {
   syncVehicleOdometerToFleetops,
   syncSingleFuelLogToFleetops,
   syncSingleDailyLogToFleetops,
+  syncSingleMaintenanceLogToFleetops,
+  deleteMaintenanceLogFromFleetops,
   syncAllWithPrimeDriveCar,
   getFleetopsClient,
   loadFleetopsCredentialsFromSettings,
@@ -1272,6 +1274,7 @@ function App() {
   const [editingVehicleId, setEditingVehicleId] = useState(null);
   const [vehicleForm, setVehicleForm] = useState({ plate: '', brand: '', model: '', year: new Date().getFullYear().toString(), currentKm: '0', itvExpiry: '', insuranceExpiry: '', status: 'active' });
   const [fuelForm, setFuelForm] = useState({ plate: '', date: getLocalDateISO(), driver: '', liters: '', costPerLiter: '', totalCost: '', gasStation: '', notes: '' });
+  const [editingMaintId, setEditingMaintId] = useState(null);
   const [maintForm, setMaintForm] = useState({ plate: '', type: 'Cambio de Aceite', date: getLocalDateISO(), kmAtService: '', cost: '', provider: '', invoiceNumber: '', notes: '' });
   const [editEmpRole, setEditEmpRole] = useState('chofer');
   const [editEmpRate, setEditEmpRate] = useState('');
@@ -16491,20 +16494,36 @@ function App() {
 
     const handleSaveMaintLog = (e) => {
       e.preventDefault();
-      if (!maintForm.plate || !maintForm.type || !maintForm.date || !maintForm.cost) {
+      if (!maintForm.plate || !maintForm.type || !maintForm.date || maintForm.cost === '') {
         setAlertMsg({ text: 'Por favor, rellena todos los campos requeridos', type: 'error' });
         return;
       }
-      const newLog = {
-        id: 'maint_' + Date.now(),
+      const wasEditing = !!editingMaintId;
+      const existingLog = wasEditing ? fleetMaintenanceLogs.find(l => l.id === editingMaintId) : null;
+      const targetLog = {
+        ...(existingLog || {}),
+        id: wasEditing ? editingMaintId : ('maint_' + Date.now()),
         ...maintForm,
         cost: Number(maintForm.cost),
-        kmAtService: Number(maintForm.kmAtService) || 0
+        kmAtService: Number(maintForm.kmAtService) || 0,
+        synced_fleetops: false
       };
 
-      const updated = [newLog, ...fleetMaintenanceLogs];
+      const updated = wasEditing
+        ? fleetMaintenanceLogs.map(l => l.id === editingMaintId ? targetLog : l)
+        : [targetLog, ...fleetMaintenanceLogs];
       setFleetMaintenanceLogs(updated);
-      saveFleetMaintenanceLogs(updated);
+      saveFleetMaintenanceLogs(updated, wasEditing ? { replaceAll: true } : {});
+
+      resolvePrimeDriveCarSyncSettings().then(syncSettings => {
+        if (syncSettings && syncSettings.autoSync) {
+          syncSingleMaintenanceLogToFleetops(targetLog).then(res => {
+            if (res.success) {
+              setFleetMaintenanceLogs(prev => prev.map(l => l.id === targetLog.id ? { ...l, pdcId: res.pdcId || l.pdcId, synced_fleetops: true } : l));
+            }
+          });
+        }
+      });
 
       const vehicle = fleetVehicles.find(v => v.plate === maintForm.plate);
       if (vehicle && Number(maintForm.kmAtService) > (Number(vehicle.currentKm) || 0)) {
@@ -16515,16 +16534,41 @@ function App() {
         saveFleetVehicles(updatedVehicles);
       }
 
+      setEditingMaintId(null);
       setMaintForm({ plate: '', type: 'Cambio de Aceite', date: todayStr, kmAtService: '', cost: '', provider: '', invoiceNumber: '', notes: '' });
       reinitSupabase();
-      setAlertMsg({ text: 'Mantenimiento registrado con éxito', type: 'success' });
+      setAlertMsg({ text: wasEditing ? 'Mantenimiento actualizado con éxito' : 'Mantenimiento registrado con éxito', type: 'success' });
+    };
+
+    const handleStartEditMaintLog = (log) => {
+      setEditingMaintId(log.id);
+      setMaintForm({
+        plate: log.plate || '',
+        type: log.type || 'Cambio de Aceite',
+        date: log.date || todayStr,
+        kmAtService: log.kmAtService !== undefined && log.kmAtService !== null ? String(log.kmAtService) : '',
+        cost: log.cost !== undefined && log.cost !== null ? String(log.cost) : '',
+        provider: log.provider || '',
+        invoiceNumber: log.invoiceNumber || '',
+        notes: log.notes || ''
+      });
+      const el = document.getElementById('maint-form-container');
+      if (el) el.scrollIntoView({ behavior: 'smooth' });
     };
 
     const handleDeleteMaintLog = (id) => {
       if (window.confirm('¿Estás seguro de que deseas eliminar este registro de mantenimiento?')) {
+        const toDelete = fleetMaintenanceLogs.find(log => log.id === id);
         const updated = fleetMaintenanceLogs.filter(log => log.id !== id);
         setFleetMaintenanceLogs(updated);
-        saveFleetMaintenanceLogs(updated);
+        saveFleetMaintenanceLogs(updated, { replaceAll: true });
+        if (toDelete) {
+          resolvePrimeDriveCarSyncSettings().then(cfg => {
+            if (cfg && cfg.autoSync) {
+              deleteMaintenanceLogFromFleetops(toDelete).catch(() => {});
+            }
+          });
+        }
         reinitSupabase();
         setAlertMsg({ text: 'Registro de mantenimiento eliminado con éxito', type: 'success' });
       }
@@ -17459,8 +17503,10 @@ function App() {
         {/* 4. TALLER / MANTENIMIENTO */}
         {fleetSubTab === 'maintenance' && (
           <div>
-            <div className="glass-panel" style={{ background: 'rgba(255, 255, 255, 0.02)', padding: '15px', borderRadius: '8px', marginBottom: '20px' }}>
-              <h3 style={{ margin: '0 0 15px 0', fontSize: '0.95rem', color: 'var(--primary)' }}>➕ Registrar Servicio en Taller o Mantenimiento</h3>
+            <div id="maint-form-container" className="glass-panel" style={{ background: 'rgba(255, 255, 255, 0.02)', padding: '15px', borderRadius: '8px', marginBottom: '20px' }}>
+              <h3 style={{ margin: '0 0 15px 0', fontSize: '0.95rem', color: 'var(--primary)' }}>
+                {editingMaintId ? '✏️ Editar Servicio en Taller o Mantenimiento' : '➕ Registrar Servicio en Taller o Mantenimiento'}
+              </h3>
               <form onSubmit={handleSaveMaintLog}>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginBottom: '15px' }}>
                   <div>
@@ -17489,6 +17535,13 @@ function App() {
                       onChange={e => setMaintForm({ ...maintForm, type: e.target.value })}
                       style={{ width: '100%', padding: '8px', fontSize: '0.8rem', background: '#333', color: '#fff', border: '1px solid rgba(255,255,255,0.1)' }}
                     >
+                      {![
+                        'Cambio de Aceite', 'Filtros', 'Neumáticos', 'Pastillas / Discos de Freno',
+                        'Embrague', 'ITV', 'Reparación Mecánica', 'Chapa y Pintura',
+                        'Revisión General / Mantenimiento', 'Seguro Anual', 'Otro'
+                      ].includes(maintForm.type) && maintForm.type && (
+                        <option value={maintForm.type}>{maintForm.type}</option>
+                      )}
                       <option value="Cambio de Aceite">Cambio de Aceite</option>
                       <option value="Filtros">Filtros</option>
                       <option value="Neumáticos">Neumáticos</option>
@@ -17571,13 +17624,26 @@ function App() {
                   />
                 </div>
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                  {editingMaintId && (
+                    <button
+                      type="button"
+                      className="action-btn"
+                      onClick={() => {
+                        setEditingMaintId(null);
+                        setMaintForm({ plate: '', type: 'Cambio de Aceite', date: todayStr, kmAtService: '', cost: '', provider: '', invoiceNumber: '', notes: '' });
+                      }}
+                      style={{ padding: '8px 15px', fontSize: '0.8rem', background: '#444' }}
+                    >
+                      Cancelar
+                    </button>
+                  )}
                   <button
                     type="submit"
                     className="action-btn"
                     style={{ padding: '8px 15px', fontSize: '0.8rem', background: 'var(--primary)' }}
                   >
-                    Registrar Mantenimiento
+                    {editingMaintId ? 'Guardar Cambios' : 'Registrar Mantenimiento'}
                   </button>
                 </div>
               </form>
@@ -17599,6 +17665,7 @@ function App() {
                       <th>Proveedor</th>
                       <th>Nº Factura</th>
                       <th>Notas</th>
+                      <th>Sync</th>
                       <th>Acciones</th>
                     </tr>
                   </thead>
@@ -17613,9 +17680,31 @@ function App() {
                         <td>{log.provider || '-'}</td>
                         <td>{log.invoiceNumber || '-'}</td>
                         <td style={{ maxWidth: '150px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={log.notes}>{log.notes || '-'}</td>
-                        <td>
+                        <td style={{ textAlign: 'center' }}>
+                          {log.synced_fleetops ? (
+                            <span title="Sincronizado con PrimeDriveCar" style={{ color: '#10b981', fontSize: '1rem', cursor: 'help' }}>☁️✅</span>
+                          ) : (
+                            <span title="Pendiente de sincronizar" style={{ color: 'var(--text-muted)', fontSize: '1rem', cursor: 'help' }}>☁️⏳</span>
+                          )}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <button
+                            onClick={() => handleStartEditMaintLog(log)}
+                            title="Editar mantenimiento"
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              color: 'var(--primary)',
+                              cursor: 'pointer',
+                              padding: '2px 6px',
+                              fontSize: '0.8rem'
+                            }}
+                          >
+                            ✏️
+                          </button>
                           <button
                             onClick={() => handleDeleteMaintLog(log.id)}
+                            title="Eliminar mantenimiento"
                             style={{
                               border: 'none',
                               background: 'transparent',
@@ -17780,9 +17869,16 @@ function App() {
                   </div>
 
                   <div className="glass-panel" style={{ background: 'rgba(255,255,255,0.02)', padding: '15px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.05)' }}>
-                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '5px' }}>Repostajes de Gasoil</div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '5px' }}>Repostajes de Gasoil / AdBlue</div>
                     <div style={{ fontSize: '1.5rem', fontWeight: 'bold', color: '#fff' }}>
                       {fleetFuelLogs.length} <span style={{ fontSize: '0.8rem', fontWeight: 'normal', color: 'var(--text-muted)' }}>totales locales</span>
+                    </div>
+                  </div>
+
+                  <div className="glass-panel" style={{ background: 'rgba(255,255,255,0.02)', padding: '15px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '5px' }}>Mantenimientos y Taller</div>
+                    <div style={{ fontSize: '1.5rem', fontWeight: 'bold', color: '#fff' }}>
+                      {fleetMaintenanceLogs.length} <span style={{ fontSize: '0.8rem', fontWeight: 'normal', color: 'var(--text-muted)' }}>totales locales</span>
                     </div>
                   </div>
                 </div>
@@ -17799,7 +17895,7 @@ function App() {
                         });
                         if (res.success) {
                           setAlertMsg({
-                            text: `Sincronización exitosa: ${res.dailySynced} diarios y ${res.fuelSynced} repostajes subidos.`,
+                            text: `Sincronización exitosa: ${res.dailySynced} diarios, ${res.fuelSynced} repostajes y ${res.maintSynced || 0} mantenimientos sincronizados.`,
                             type: 'success'
                           });
                           loadData();

@@ -110,8 +110,13 @@ const fleetopsClient = {
       options.body = JSON.stringify(params.payload);
     } else if (action === 'update') {
       method = 'PATCH';
+      headers['Prefer'] = 'return=representation';
       url += `?id=eq.${params.id}`;
       options.body = JSON.stringify(params.payload);
+    } else if (action === 'delete') {
+      method = 'DELETE';
+      headers['Prefer'] = 'return=representation';
+      url += `?id=eq.${params.id}`;
     }
 
     options.method = method;
@@ -121,7 +126,8 @@ const fleetopsClient = {
       const errText = await res.text();
       throw new Error(`Direct REST error: ${res.statusText} - ${errText}`);
     }
-    return await res.json();
+    const respText = await res.text();
+    return respText ? JSON.parse(respText) : [];
   },
 
   select: async (table, queryParams = '') => {
@@ -134,6 +140,10 @@ const fleetopsClient = {
 
   update: async (table, id, payload) => {
     return await fleetopsClient.callProxy('update', table, { id, payload });
+  },
+
+  delete: async (table, id) => {
+    return await fleetopsClient.callDirect('delete', table, { id });
   }
 };
 
@@ -7400,22 +7410,49 @@ export function getFleetMaintenanceLogs() {
   }
 }
 
-export async function saveFleetMaintenanceLogs(logs) {
+export async function saveFleetMaintenanceLogs(logs, options = {}) {
   const adminId = getActiveAdminId();
-  const valStr = JSON.stringify(logs);
-  safeStorageSet(`delivery_fleet_maintenance_logs_${adminId}`, valStr);
-  safeStorageSet('delivery_fleet_maintenance_logs', valStr); // fallback local
+  let finalLogs = Array.isArray(logs) ? [...logs] : [];
+  safeStorageSet(`delivery_fleet_maintenance_logs_${adminId}`, JSON.stringify(finalLogs));
+  safeStorageSet('delivery_fleet_maintenance_logs', JSON.stringify(finalLogs)); // fallback local
   if (supabase) {
-    const { error } = await supabase.from('delivery_settings').upsert({
-      key: `fleet_maintenance_logs_${adminId}`,
-      value: valStr
-    });
-    if (error) {
-      console.error("Error saving fleet maintenance logs to Supabase:", error);
-      return { success: false, error };
+    isSaving++;
+    try {
+      if (!options.replaceAll) {
+        const { data: cloudRow } = await supabase
+          .from('delivery_settings')
+          .select('value')
+          .eq('key', `fleet_maintenance_logs_${adminId}`)
+          .maybeSingle();
+        if (cloudRow?.value) {
+          try {
+            const cloudLogs = JSON.parse(cloudRow.value);
+            if (Array.isArray(cloudLogs)) {
+              const byId = new Map();
+              cloudLogs.forEach(l => { if (l && l.id) byId.set(String(l.id), l); });
+              finalLogs.forEach(l => { if (l && l.id) byId.set(String(l.id), { ...(byId.get(String(l.id)) || {}), ...l }); });
+              finalLogs = Array.from(byId.values()).sort((a, b) => (b.date || '').localeCompare(a.date || '') || String(b.id).localeCompare(String(a.id)));
+            }
+          } catch (_) {}
+        }
+      }
+      const valStr = JSON.stringify(finalLogs);
+      safeStorageSet(`delivery_fleet_maintenance_logs_${adminId}`, valStr);
+      safeStorageSet('delivery_fleet_maintenance_logs', valStr);
+      const { error } = await supabase.from('delivery_settings').upsert({
+        key: `fleet_maintenance_logs_${adminId}`,
+        value: valStr
+      });
+      if (error) {
+        console.error("Error saving fleet maintenance logs to Supabase:", error);
+        return { success: false, error };
+      }
+      notifySync();
+    } finally {
+      isSaving = Math.max(0, isSaving - 1);
     }
   }
-  return { success: true };
+  return { success: true, logs: finalLogs };
 }
 
 export function getFleetDailyLogs() {
@@ -7740,7 +7777,100 @@ export async function syncSingleDailyLogToFleetops(log) {
   }
 }
 
-// Sincroniza todos los repostajes y diarios de km pendientes
+// Sincroniza un único mantenimiento a PrimeDriveCar (inserta o actualiza)
+export async function syncSingleMaintenanceLogToFleetops(log) {
+  if (!fleetopsUrl || !fleetopsKey) {
+    await loadFleetopsCredentialsFromSettings();
+  }
+  if (!fleetopsUrl || !fleetopsKey) return { success: false, error: 'La conexión con PrimeDriveCar no está configurada.' };
+
+  try {
+    const fVehicles = await fleetopsClient.select('vehicles', 'select=id,plate,current_km');
+    const normPlate = String(log.plate || '').replace(/\s+/g, '').toUpperCase();
+    const matchVeh = (fVehicles || []).find(v => v.plate.replace(/\s+/g, '').toUpperCase() === normPlate);
+    if (!matchVeh) return { success: false, error: `Vehículo con matrícula ${log.plate} no encontrado en PrimeDriveCar.` };
+
+    const syncSettings = await resolvePrimeDriveCarSyncSettings();
+    let defaultUserId = syncSettings.userId;
+    if (!defaultUserId) {
+      const users = await fleetopsClient.select('users', 'select=id');
+      defaultUserId = users && users.length > 0 ? users[0].id : null;
+    }
+    if (!defaultUserId) return { success: false, error: 'No se encontraron usuarios en PrimeDriveCar para atribuir el registro.' };
+
+    // Resolver tipo de mantenimiento en PrimeDriveCar
+    const maintTypes = await fleetopsClient.select('maintenance_types', 'select=id,name');
+    const normStr = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const targetTypeNorm = normStr(log.type || 'Libre');
+    let matchType = (maintTypes || []).find(t => normStr(t.name) === targetTypeNorm)
+      || (maintTypes || []).find(t => targetTypeNorm.includes(normStr(t.name)) || normStr(t.name).includes(targetTypeNorm))
+      || (maintTypes || []).find(t => normStr(t.name) === 'libre');
+    let maintTypeId = matchType ? matchType.id : (maintTypes && maintTypes[0] ? maintTypes[0].id : null);
+
+    const logDateStr = String(log.date || '').slice(0, 10);
+    const pdcId = log.pdcId || (String(log.id || '').startsWith('maint_') && String(log.id).length > 30 ? String(log.id).slice(6) : null);
+
+    const payload = {
+      vehicle_id: matchVeh.id,
+      maintenance_type_id: maintTypeId,
+      user_id: defaultUserId,
+      date: logDateStr + 'T00:00:00',
+      km_at_service: Number(log.kmAtService) || matchVeh.current_km || 0,
+      cost: Number(log.cost) || 0,
+      provider: log.provider || '',
+      invoice_number: log.invoiceNumber || '',
+      notes: log.notes || '',
+      status: 'completed'
+    };
+
+    let savedPdcId = pdcId;
+    if (pdcId) {
+      const existing = await fleetopsClient.select('maintenance_logs', `select=id&id=eq.${pdcId}`);
+      if (existing && existing.length > 0) {
+        await fleetopsClient.update('maintenance_logs', pdcId, payload);
+      } else {
+        savedPdcId = generateUUID();
+        await fleetopsClient.insert('maintenance_logs', { id: savedPdcId, ...payload });
+      }
+    } else {
+      savedPdcId = generateUUID();
+      await fleetopsClient.insert('maintenance_logs', { id: savedPdcId, ...payload });
+    }
+
+    if (log.kmAtService && Number(log.kmAtService) > matchVeh.current_km) {
+      await fleetopsClient.update('vehicles', matchVeh.id, { current_km: Number(log.kmAtService) });
+    }
+
+    const localMaint = getFleetMaintenanceLogs();
+    const idx = localMaint.findIndex(l => l.id === log.id);
+    if (idx !== -1) {
+      localMaint[idx] = { ...localMaint[idx], pdcId: savedPdcId, synced_fleetops: true };
+      await saveFleetMaintenanceLogs(localMaint, { replaceAll: true });
+    }
+
+    return { success: true, pdcId: savedPdcId };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function deleteMaintenanceLogFromFleetops(log) {
+  if (!log) return { success: false };
+  const pdcId = log.pdcId || (String(log.id || '').startsWith('maint_') && String(log.id).length > 30 ? String(log.id).slice(6) : null);
+  if (!pdcId) return { success: true };
+  if (!fleetopsUrl || !fleetopsKey) {
+    await loadFleetopsCredentialsFromSettings();
+  }
+  if (!fleetopsUrl || !fleetopsKey) return { success: false };
+  try {
+    await fleetopsClient.delete('maintenance_logs', pdcId);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+// Sincroniza bidireccionalmente diarios de km, repostajes, mantenimientos y odómetros con PrimeDriveCar
 export async function syncAllWithPrimeDriveCar(onProgress) {
   if (!fleetopsUrl || !fleetopsKey) {
     await loadFleetopsCredentialsFromSettings();
@@ -7755,21 +7885,28 @@ export async function syncAllWithPrimeDriveCar(onProgress) {
   };
 
   try {
-    logProgress('Iniciando sincronización completa con PrimeDriveCar...');
+    logProgress('Iniciando sincronización bidireccional con PrimeDriveCar...');
 
-    // 1. Obtener vehículos
-    logProgress('Obteniendo vehículos de PrimeDriveCar...');
+    // 1. Obtener vehículos, tipos de mantenimiento y choferes
+    logProgress('Obteniendo vehículos, choferes y catálogos de PrimeDriveCar...');
     const fVehicles = await fleetopsClient.select('vehicles', 'select=id,plate,current_km');
+    const fMaintTypes = await fleetopsClient.select('maintenance_types', 'select=id,name');
+    const drivers = await fleetopsClient.select('drivers', 'select=id,name');
 
     const vehicleMap = {};
-    fVehicles.forEach(v => {
+    const vehById = {};
+    (fVehicles || []).forEach(v => {
       vehicleMap[v.plate.replace(/\s+/g, '').toUpperCase()] = v;
+      vehById[v.id] = v;
+    });
+    const typeById = Object.fromEntries((fMaintTypes || []).map(t => [t.id, t.name]));
+    const driverNameMap = { 'RAFAEL': 'Rafael Maldonado', 'ANIBAL': 'Anibal Franco Galeano', 'MAURICIO': 'Mauricio Estupiñan' };
+    const driverById = {};
+    (drivers || []).forEach(d => {
+      driverById[d.id] = driverNameMap[String(d.name || '').toUpperCase()] || d.name || '';
     });
 
-    // 2. Obtener choferes y usuarios
-    logProgress('Obteniendo choferes y usuarios de PrimeDriveCar...');
-    const drivers = await fleetopsClient.select('drivers', 'select=id,name');
-    const syncSettings = getPrimeDriveCarSyncSettings();
+    const syncSettings = await resolvePrimeDriveCarSyncSettings();
     let defaultUserId = syncSettings.userId;
     if (!defaultUserId) {
       const users = await fleetopsClient.select('users', 'select=id');
@@ -7777,67 +7914,165 @@ export async function syncAllWithPrimeDriveCar(onProgress) {
     }
     if (!defaultUserId) throw new Error('No hay usuarios configurados en PrimeDriveCar para atribuir registros.');
 
-    // 3. Sincronizar Diarios de Kilómetros
+    // 2. Sincronizar Diarios de Kilómetros (Subida + Bajada)
     logProgress('Sincronizando diarios de kilómetros...');
     const localDailyLogs = getFleetDailyLogs() || [];
     const pendingDailyLogs = localDailyLogs.filter(log => !log.synced_fleetops);
 
     let dailySynced = 0;
-    if (pendingDailyLogs.length === 0) {
-      logProgress('No hay diarios de kilómetros pendientes de sincronización.');
-    } else {
-      for (const log of pendingDailyLogs) {
-        logProgress(`Sincronizando diario km para ${log.plate} el ${log.date}...`);
-        const res = await syncSingleDailyLogToFleetops(log);
-        if (res.success) {
-          dailySynced++;
-        } else {
-          logProgress(`❌ Error sincronizando diario km ${log.date}: ${res.error}`);
-        }
-      }
+    for (const log of pendingDailyLogs) {
+      logProgress(`Subiendo diario km para ${log.plate} el ${log.date}...`);
+      const res = await syncSingleDailyLogToFleetops(log);
+      if (res.success) dailySynced++;
+      else logProgress(`❌ Error diario km ${log.date}: ${res.error}`);
     }
 
-    // 4. Sincronizar Repostajes
+    const pdcDailyAll = await fleetopsClient.select('daily_logs', 'select=*&order=date.desc');
+    const currentDaily = getFleetDailyLogs() || [];
+    const dailyKeySet = new Set(currentDaily.map(d => String(d.plate || '').replace(/\s+/g, '').toUpperCase() + '|' + d.date));
+    let dailyPulled = 0;
+    for (const d of (pdcDailyAll || [])) {
+      const veh = vehById[d.vehicle_id];
+      if (!veh) continue;
+      const dateStr = String(d.date).slice(0, 10);
+      const k = veh.plate.replace(/\s+/g, '').toUpperCase() + '|' + dateStr;
+      if (dailyKeySet.has(k)) continue;
+      currentDaily.push({
+        id: `daily_${d.id}`,
+        plate: veh.plate,
+        date: dateStr,
+        kmStart: Number(d.km_start) || 0,
+        kmEnd: Number(d.km_end) || 0,
+        kmTraveled: Number(d.km_traveled) || 0,
+        kmL: d.km_l ? Number(d.km_l) : null,
+        notes: d.notes || 'Sincronizado desde PrimeDriveCar',
+        synced_fleetops: true
+      });
+      dailyKeySet.add(k);
+      dailyPulled++;
+    }
+    if (dailyPulled > 0) {
+      await saveFleetDailyLogs(currentDaily);
+      logProgress(`📥 Importados ${dailyPulled} diarios de km desde PrimeDriveCar.`);
+    }
+
+    // 3. Sincronizar Repostajes (Subida + Bajada)
     logProgress('Sincronizando repostajes...');
     const localFuelLogs = getFleetFuelLogs() || [];
     const pendingFuelLogs = localFuelLogs.filter(log => !log.synced_fleetops);
 
     let fuelSynced = 0;
-    if (pendingFuelLogs.length === 0) {
-      logProgress('No hay repostajes pendientes de sincronización.');
-    } else {
-      for (const log of pendingFuelLogs) {
-        logProgress(`Sincronizando repostaje para ${log.plate} el ${log.date} (${log.liters}L)...`);
-        const res = await syncSingleFuelLogToFleetops(log);
-        if (res.success) {
-          fuelSynced++;
-        } else {
-          logProgress(`❌ Error sincronizando repostaje ${log.date}: ${res.error}`);
-        }
-      }
+    for (const log of pendingFuelLogs) {
+      logProgress(`Subiendo repostaje para ${log.plate} el ${log.date} (${log.liters}L)...`);
+      const res = await syncSingleFuelLogToFleetops(log);
+      if (res.success) fuelSynced++;
+      else logProgress(`❌ Error repostaje ${log.date}: ${res.error}`);
     }
 
-    // 5. Odómetro (Sincronizar cambios de odómetros locales que sean mayores)
-    logProgress('Actualizando kilómetros de los vehículos en PrimeDriveCar...');
+    const pdcFuelAll = await fleetopsClient.select('fuel_logs', 'select=*&order=date.desc');
+    const currentFuel = getFleetFuelLogs() || [];
+    const fuelKeySet = new Set(currentFuel.map(f => String(f.plate || '').replace(/\s+/g, '').toUpperCase() + '|' + f.date + '|' + Number(f.liters).toFixed(1)));
+    let fuelPulled = 0;
+    for (const f of (pdcFuelAll || [])) {
+      const veh = vehById[f.vehicle_id];
+      if (!veh) continue;
+      const dateStr = String(f.date).slice(0, 10);
+      const k = veh.plate.replace(/\s+/g, '').toUpperCase() + '|' + dateStr + '|' + Number(f.liters).toFixed(1);
+      if (fuelKeySet.has(k)) continue;
+      const isAdBlue = String(f.fuel_type || '').toLowerCase() === 'adblue';
+      const baseNotes = (f.notes || '').trim();
+      currentFuel.push({
+        id: `fuel_${f.id}`,
+        pdcId: f.id,
+        plate: veh.plate,
+        date: dateStr,
+        driver: f.driver_id ? (driverById[f.driver_id] || '') : '',
+        liters: Number(Number(f.liters).toFixed(2)),
+        costPerLiter: Number(Number(f.cost_per_liter).toFixed(3)),
+        totalCost: Number(Number(f.total_cost).toFixed(2)),
+        fuelType: f.fuel_type || 'diesel',
+        gasStation: (f.gas_station || '').trim(),
+        notes: isAdBlue ? (baseNotes ? `[AdBlue] ${baseNotes}` : '[AdBlue] Sincronizado desde PrimeDriveCar') : (baseNotes || 'Sincronizado desde PrimeDriveCar'),
+        synced_fleetops: true
+      });
+      fuelKeySet.add(k);
+      fuelPulled++;
+    }
+    if (fuelPulled > 0) {
+      await saveFleetFuelLogs(currentFuel);
+      logProgress(`📥 Importados ${fuelPulled} repostajes desde PrimeDriveCar.`);
+    }
+
+    // 4. Sincronizar Mantenimientos (Subida + Bajada)
+    logProgress('Sincronizando mantenimientos y taller...');
+    const localMaintLogs = getFleetMaintenanceLogs() || [];
+    const pendingMaintLogs = localMaintLogs.filter(log => !log.synced_fleetops);
+
+    let maintSynced = 0;
+    for (const log of pendingMaintLogs) {
+      logProgress(`Subiendo mantenimiento para ${log.plate} el ${log.date}...`);
+      const res = await syncSingleMaintenanceLogToFleetops(log);
+      if (res.success) maintSynced++;
+      else logProgress(`❌ Error mantenimiento ${log.date}: ${res.error}`);
+    }
+
+    const pdcMaintAll = await fleetopsClient.select('maintenance_logs', 'select=*&order=date.desc');
+    const currentMaint = getFleetMaintenanceLogs() || [];
+    const maintPdcIds = new Set(currentMaint.map(m => m.pdcId || String(m.id || '').replace(/^maint_/, '')));
+    let maintPulled = 0;
+    for (const m of (pdcMaintAll || [])) {
+      if (maintPdcIds.has(m.id)) continue;
+      const veh = vehById[m.vehicle_id];
+      if (!veh) continue;
+      currentMaint.push({
+        id: `maint_${m.id}`,
+        pdcId: m.id,
+        plate: veh.plate,
+        type: typeById[m.maintenance_type_id] || 'Revisión General / Mantenimiento',
+        date: String(m.date).slice(0, 10),
+        kmAtService: m.km_at_service ? Number(m.km_at_service) : 0,
+        cost: Number(m.cost) || 0,
+        provider: (m.provider || '').trim(),
+        invoiceNumber: (m.invoice_number || '').trim(),
+        notes: (m.notes || '').trim(),
+        synced_fleetops: true
+      });
+      maintPdcIds.add(m.id);
+      maintPulled++;
+    }
+    if (maintPulled > 0) {
+      await saveFleetMaintenanceLogs(currentMaint);
+      logProgress(`📥 Importados ${maintPulled} mantenimientos desde PrimeDriveCar.`);
+    }
+
+    // 5. Odómetros (Sincronizar máximo en ambos sentidos)
+    logProgress('Unificando odómetros de los vehículos...');
+    const localVehs = getFleetVehicles() || [];
+    let vehUpdatedLocal = false;
     for (const plate in vehicleMap) {
       const fVeh = vehicleMap[plate];
-      const localVehs = getFleetVehicles();
-      const localVeh = localVehs.find(v => v.plate.replace(/\s+/g, '').toUpperCase() === plate);
-      if (localVeh && localVeh.currentKm && Number(localVeh.currentKm) > fVeh.current_km) {
-        logProgress(`Actualizando odómetro de ${plate}: ${fVeh.current_km} km -> ${localVeh.currentKm} km...`);
-        try {
-          await fleetopsClient.update('vehicles', fVeh.id, { current_km: Number(localVeh.currentKm) });
-        } catch (updErr) {
-          logProgress(`❌ Error actualizando odómetro de ${plate}: ${updErr.message}`);
+      const vIdx = localVehs.findIndex(v => v.plate.replace(/\s+/g, '').toUpperCase() === plate);
+      if (vIdx !== -1) {
+        const localKm = Number(localVehs[vIdx].currentKm) || 0;
+        const pdcKm = Number(fVeh.current_km) || 0;
+        if (localKm > pdcKm) {
+          await fleetopsClient.update('vehicles', fVeh.id, { current_km: localKm });
+        } else if (pdcKm > localKm) {
+          localVehs[vIdx] = { ...localVehs[vIdx], currentKm: String(pdcKm) };
+          vehUpdatedLocal = true;
         }
       }
     }
+    if (vehUpdatedLocal) {
+      await saveFleetVehicles(localVehs);
+    }
 
-    logProgress('🎉 ¡Sincronización finalizada con éxito!');
+    logProgress('🎉 ¡Sincronización bidireccional finalizada con éxito!');
     return {
       success: true,
-      dailySynced,
-      fuelSynced
+      dailySynced: dailySynced + dailyPulled,
+      fuelSynced: fuelSynced + fuelPulled,
+      maintSynced: maintSynced + maintPulled
     };
 
   } catch (err) {
