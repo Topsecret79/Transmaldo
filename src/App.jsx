@@ -533,7 +533,9 @@ import {
   getFleetDailyLogs,
   saveFleetDailyLogs,
   getPrimeDriveCarSyncSettings,
+  resolvePrimeDriveCarSyncSettings,
   savePrimeDriveCarSyncSettings,
+  syncVehicleOdometerToFleetops,
   syncSingleFuelLogToFleetops,
   syncSingleDailyLogToFleetops,
   syncAllWithPrimeDriveCar,
@@ -1307,10 +1309,12 @@ function App() {
         try {
           const usersList = await client.select('users', 'select=id,name,email');
           setSyncUsers(usersList);
-          const currentSettings = getPrimeDriveCarSyncSettings();
-          if (!currentSettings.userId && usersList.length > 0) {
+          const currentSettings = await resolvePrimeDriveCarSyncSettings();
+          setSyncAutoEnabled(!!currentSettings.autoSync);
+          if (currentSettings.userId) {
+            setSelectedSyncUserId(currentSettings.userId);
+          } else if (usersList.length > 0) {
             setSelectedSyncUserId(usersList[0].id);
-            savePrimeDriveCarSyncSettings({ ...currentSettings, userId: usersList[0].id });
           }
         } catch (e) {
           console.error("Error cargando usuarios de PrimeDriveCar:", e);
@@ -4030,6 +4034,9 @@ function App() {
     setIfChangedOuter(setFleetFuelLogs, getFleetFuelLogs() || []);
     setIfChangedOuter(setFleetMaintenanceLogs, getFleetMaintenanceLogs() || []);
     setIfChangedOuter(setFleetDailyLogs, getFleetDailyLogs() || []);
+    const pdcSyncCfg = getPrimeDriveCarSyncSettings();
+    setSyncAutoEnabled(!!pdcSyncCfg.autoSync);
+    if (pdcSyncCfg.userId) setSelectedSyncUserId(pdcSyncCfg.userId);
     setFixedRateLogs(prev => {
       const fromStorage = getFixedRateLogs() || [];
       const merged = mergeFixedRateLogsArrays(prev || [], fromStorage).filter(x => x && !x._deleted);
@@ -7606,8 +7613,8 @@ function App() {
         }
         await saveFleetDailyLogs(updatedDailyLogs);
 
-        // Auto-sincronización con PrimeDriveCar si está activa
-        const syncSettings = getPrimeDriveCarSyncSettings();
+        // Auto-sincronización con PrimeDriveCar si está activa (lee desde nube si hace falta)
+        const syncSettings = await resolvePrimeDriveCarSyncSettings();
         if (syncSettings && syncSettings.autoSync) {
           syncSingleDailyLogToFleetops(newDailyLog).then(res => {
             if (res.success) {
@@ -7651,8 +7658,8 @@ function App() {
           const updatedFuelLogs = [newFuelLog, ...currentFuelLogs];
           await saveFleetFuelLogs(updatedFuelLogs);
 
-          const syncSettings = getPrimeDriveCarSyncSettings();
-          if (syncSettings && syncSettings.autoSync) {
+          const fuelSyncSettings = await resolvePrimeDriveCarSyncSettings();
+          if (fuelSyncSettings && fuelSyncSettings.autoSync) {
             syncSingleFuelLogToFleetops(newFuelLog).then(res => {
               if (res.success) {
                 console.log("Repostaje sincronizado automáticamente con PrimeDriveCar");
@@ -7910,7 +7917,7 @@ function App() {
       await saveFleetDailyLogs(updatedDailyLogs);
 
       // Auto-sincronización con PrimeDriveCar si está activa
-      const syncSettings = getPrimeDriveCarSyncSettings();
+      const syncSettings = await resolvePrimeDriveCarSyncSettings();
       if (syncSettings && syncSettings.autoSync) {
         syncSingleDailyLogToFleetops(newDailyLog).then(res => {
           if (res.success) {
@@ -16382,8 +16389,16 @@ function App() {
         setAlertMsg({ text: 'Vehículo registrado con éxito', type: 'success' });
       }
 
+      const wasEditingVehicle = !!editingVehicleId;
       setFleetVehicles(updatedVehicles);
-      saveFleetVehicles(updatedVehicles);
+      saveFleetVehicles(updatedVehicles, wasEditingVehicle ? { replaceAll: true } : {});
+      if (wasEditingVehicle) {
+        resolvePrimeDriveCarSyncSettings().then(cfg => {
+          if (cfg && cfg.autoSync) {
+            syncVehicleOdometerToFleetops(plateUpper, vehicleForm.currentKm).catch(() => {});
+          }
+        });
+      }
 
       // Integración con platesList global (platesList es array de strings)
       const plateExists = platesList.some(p => (typeof p === 'object' ? p.plate : p) === plateUpper);
@@ -16443,16 +16458,17 @@ function App() {
       saveFleetFuelLogs(updated);
 
       // Auto-sincronización con PrimeDriveCar si está activa
-      const syncSettings = getPrimeDriveCarSyncSettings();
-      if (syncSettings && syncSettings.autoSync) {
-        syncSingleFuelLogToFleetops(newLog).then(res => {
-          if (res.success) {
-            console.log("Repostaje sincronizado automáticamente con PrimeDriveCar");
-          } else {
-            console.error("Error en auto-sincronización de repostaje:", res.error);
-          }
-        });
-      }
+      resolvePrimeDriveCarSyncSettings().then(syncSettings => {
+        if (syncSettings && syncSettings.autoSync) {
+          syncSingleFuelLogToFleetops(newLog).then(res => {
+            if (res.success) {
+              console.log("Repostaje sincronizado automáticamente con PrimeDriveCar");
+            } else {
+              console.error("Error en auto-sincronización de repostaje:", res.error);
+            }
+          });
+        }
+      });
 
       if (calculatedPrice > 0) {
         handleUpdateFuelPrice(calculatedPrice);
@@ -16571,16 +16587,17 @@ function App() {
       saveFleetDailyLogs(updated);
 
       // Auto-sincronización con PrimeDriveCar si está activa
-      const syncSettings = getPrimeDriveCarSyncSettings();
-      if (syncSettings && syncSettings.autoSync) {
-        syncSingleDailyLogToFleetops(newLog).then(res => {
-          if (res.success) {
-            console.log("Diario de kilómetros sincronizado automáticamente con PrimeDriveCar");
-          } else {
-            console.error("Error en auto-sincronización de diario km:", res.error);
-          }
-        });
-      }
+      resolvePrimeDriveCarSyncSettings().then(syncSettings => {
+        if (syncSettings && syncSettings.autoSync) {
+          syncSingleDailyLogToFleetops(newLog).then(res => {
+            if (res.success) {
+              console.log("Diario de kilómetros sincronizado automáticamente con PrimeDriveCar");
+            } else {
+              console.error("Error en auto-sincronización de diario km:", res.error);
+            }
+          });
+        }
+      });
 
       const vehicle = fleetVehicles.find(v => v.plate === plate);
       if (vehicle && end > (Number(vehicle.currentKm) || 0)) {

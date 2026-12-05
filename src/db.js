@@ -884,12 +884,21 @@ export function setupRealtimeChannel() {
             syncShiftsFromCloud().catch(() => {});
             return;
           }
-          if (record.key && record.key.startsWith('fleet_daily_logs_')) {
+          if (record.key && (
+            record.key.startsWith('fleet_daily_logs_') ||
+            record.key.startsWith('fleet_vehicles_') ||
+            record.key.startsWith('fleet_fuel_logs_') ||
+            record.key.startsWith('fleet_maintenance_logs_') ||
+            record.key.startsWith('primedrivecar_sync_settings_')
+          )) {
             try {
               const myAdminId = getActiveAdminId();
-              if (record.key === `fleet_daily_logs_${myAdminId}`) {
+              if (record.key.endsWith(`_${myAdminId}`)) {
                 safeStorageSet(`delivery_${record.key}`, record.value);
-                safeStorageSet('delivery_fleet_daily_logs', record.value);
+                const baseKey = record.key.slice(0, -(myAdminId.length + 1));
+                if (baseKey.startsWith('fleet_')) {
+                  safeStorageSet(`delivery_${baseKey}`, record.value);
+                }
                 notifySync();
               }
             } catch (e) {}
@@ -2523,6 +2532,13 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
       if (dailySetting) {
         safeStorageSet(`delivery_fleet_daily_logs_${adminId}`, dailySetting.value);
         safeStorageSet('delivery_fleet_daily_logs', dailySetting.value);
+      }
+
+      // PrimeDriveCar Sync Settings (compartido en nube para que todos los choferes auto-sincronicen al cerrar turno)
+      const pdcSyncKey = `primedrivecar_sync_settings_${adminId}`;
+      const pdcSyncSetting = settings.find(s => s.key === pdcSyncKey);
+      if (pdcSyncSetting && pdcSyncSetting.value) {
+        safeStorageSet(`delivery_primedrivecar_sync_settings_${adminId}`, pdcSyncSetting.value);
       }
 
       // Fixed Rate Logs (Tarifa Fija por jornada y furgoneta — aislado por administrador y con vista supervisora para Super Administrador)
@@ -7492,30 +7508,89 @@ export function getPrimeDriveCarSyncSettings() {
   }
 }
 
-export function savePrimeDriveCarSyncSettings(settings) {
+export async function resolvePrimeDriveCarSyncSettings() {
   const adminId = getActiveAdminId();
-  safeStorageSet(`delivery_primedrivecar_sync_settings_${adminId}`, JSON.stringify(settings));
+  const localRaw = localStorage.getItem(`delivery_primedrivecar_sync_settings_${adminId}`);
+  if (localRaw) {
+    try {
+      const parsed = JSON.parse(localRaw);
+      if (parsed && typeof parsed.autoSync === 'boolean') return parsed;
+    } catch (e) {}
+  }
+  if (supabase) {
+    try {
+      const { data } = await supabase
+        .from('delivery_settings')
+        .select('value')
+        .eq('key', `primedrivecar_sync_settings_${adminId}`)
+        .maybeSingle();
+      if (data && data.value) {
+        safeStorageSet(`delivery_primedrivecar_sync_settings_${adminId}`, data.value);
+        return JSON.parse(data.value);
+      }
+    } catch (e) {}
+  }
+  return getPrimeDriveCarSyncSettings();
+}
+
+export async function savePrimeDriveCarSyncSettings(settings) {
+  const adminId = getActiveAdminId();
+  const valStr = JSON.stringify(settings);
+  safeStorageSet(`delivery_primedrivecar_sync_settings_${adminId}`, valStr);
+  if (supabase) {
+    try {
+      await supabase.from('delivery_settings').upsert({
+        key: `primedrivecar_sync_settings_${adminId}`,
+        value: valStr
+      });
+      notifySync();
+    } catch (e) {
+      console.error('Error guardando ajustes de sincronización PrimeDriveCar en Supabase:', e);
+    }
+  }
+}
+
+export async function syncVehicleOdometerToFleetops(plate, newKm) {
+  if (!plate || newKm === undefined || newKm === null || newKm === '') return { success: false };
+  if (!fleetopsUrl || !fleetopsKey) {
+    await loadFleetopsCredentialsFromSettings();
+  }
+  if (!fleetopsUrl || !fleetopsKey) return { success: false, error: 'La conexión con PrimeDriveCar no está configurada.' };
+  try {
+    const fVehicles = await fleetopsClient.select('vehicles', 'select=id,plate,current_km');
+    const normPlate = String(plate).replace(/\s+/g, '').toUpperCase();
+    const matchVeh = (fVehicles || []).find(v => v.plate.replace(/\s+/g, '').toUpperCase() === normPlate);
+    if (!matchVeh) return { success: false, error: `Vehículo ${plate} no encontrado en PrimeDriveCar.` };
+    await fleetopsClient.update('vehicles', matchVeh.id, { current_km: Number(newKm) });
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
 }
 
 // Sincroniza un único repostaje a PrimeDriveCar
 export async function syncSingleFuelLogToFleetops(log) {
+  if (!fleetopsUrl || !fleetopsKey) {
+    await loadFleetopsCredentialsFromSettings();
+  }
   if (!fleetopsUrl || !fleetopsKey) return { success: false, error: 'La conexión con PrimeDriveCar no está configurada.' };
 
   try {
     const fVehicles = await fleetopsClient.select('vehicles', 'select=id,plate,current_km');
-    const normPlate = log.plate.replace(/\s+/g, '').toUpperCase();
+    const normPlate = String(log.plate || '').replace(/\s+/g, '').toUpperCase();
     const matchVeh = fVehicles.find(v => v.plate.replace(/\s+/g, '').toUpperCase() === normPlate);
     if (!matchVeh) return { success: false, error: `Vehículo con matrícula ${log.plate} no encontrado en PrimeDriveCar.` };
 
     const drivers = await fleetopsClient.select('drivers', 'select=id,name');
     let driverId = null;
     if (log.driver && drivers) {
-      const normDriver = log.driver.toLowerCase();
-      const matchDriver = drivers.find(d => normDriver.includes(d.name.toLowerCase()) || d.name.toLowerCase().includes(normDriver));
+      const normText = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      const normDriver = normText(log.driver);
+      const matchDriver = drivers.find(d => normDriver.includes(normText(d.name)) || normText(d.name).includes(normDriver));
       if (matchDriver) driverId = matchDriver.id;
     }
 
-    const syncSettings = getPrimeDriveCarSyncSettings();
+    const syncSettings = await resolvePrimeDriveCarSyncSettings();
     let defaultUserId = syncSettings.userId;
     if (!defaultUserId) {
       const users = await fleetopsClient.select('users', 'select=id');
@@ -7523,17 +7598,25 @@ export async function syncSingleFuelLogToFleetops(log) {
     }
     if (!defaultUserId) return { success: false, error: 'No se encontraron usuarios en PrimeDriveCar para atribuir el registro.' };
 
-    let kmAtRefuel = matchVeh.current_km || 0;
-    const deliveryVehs = getFleetVehicles();
-    const localVeh = deliveryVehs.find(v => v.plate.replace(/\s+/g, '').toUpperCase() === normPlate);
-    if (localVeh && localVeh.currentKm) {
-      kmAtRefuel = Number(localVeh.currentKm) || kmAtRefuel;
+    // Buscar primero el odómetro exacto registrado ese mismo día para esa matrícula
+    let kmAtRefuel = 0;
+    const dailyLogs = getFleetDailyLogs() || [];
+    const exactDayLog = dailyLogs.find(d => d && String(d.plate || '').replace(/\s+/g, '').toUpperCase() === normPlate && d.date === log.date && Number(d.kmEnd) > 0);
+    if (exactDayLog) {
+      kmAtRefuel = Number(exactDayLog.kmEnd);
+    } else {
+      kmAtRefuel = matchVeh.current_km || 0;
+      const deliveryVehs = getFleetVehicles();
+      const localVeh = deliveryVehs.find(v => v.plate.replace(/\s+/g, '').toUpperCase() === normPlate);
+      if (localVeh && localVeh.currentKm) {
+        kmAtRefuel = Number(localVeh.currentKm) || kmAtRefuel;
+      }
     }
 
     // Verificar duplicado
-    const logDate = new Date(log.date);
-    const startOfDay = new Date(logDate.setHours(0,0,0,0)).toISOString();
-    const endOfDay = new Date(logDate.setHours(23,59,59,999)).toISOString();
+    const logDateStr = String(log.date || '').slice(0, 10);
+    const startOfDay = new Date(logDateStr + 'T00:00:00.000Z').toISOString();
+    const endOfDay = new Date(logDateStr + 'T23:59:59.999Z').toISOString();
 
     const existingFuel = await fleetopsClient.select(
       'fuel_logs',
@@ -7557,7 +7640,7 @@ export async function syncSingleFuelLogToFleetops(log) {
       vehicle_id: matchVeh.id,
       driver_id: driverId,
       user_id: defaultUserId,
-      date: new Date(log.date).toISOString(),
+      date: logDateStr + 'T00:00:00',
       liters: Number(log.liters),
       cost_per_liter: Number(log.costPerLiter),
       total_cost: Number(log.totalCost),
@@ -7584,25 +7667,36 @@ export async function syncSingleFuelLogToFleetops(log) {
 
 // Sincroniza un único diario de km a PrimeDriveCar
 export async function syncSingleDailyLogToFleetops(log) {
+  if (!fleetopsUrl || !fleetopsKey) {
+    await loadFleetopsCredentialsFromSettings();
+  }
   if (!fleetopsUrl || !fleetopsKey) return { success: false, error: 'La conexión con PrimeDriveCar no está configurada.' };
 
   try {
     const fVehicles = await fleetopsClient.select('vehicles', 'select=id,plate,current_km');
-    const normPlate = log.plate.replace(/\s+/g, '').toUpperCase();
+    const normPlate = String(log.plate || '').replace(/\s+/g, '').toUpperCase();
     const matchVeh = fVehicles.find(v => v.plate.replace(/\s+/g, '').toUpperCase() === normPlate);
     if (!matchVeh) return { success: false, error: `Vehículo con matrícula ${log.plate} no encontrado en PrimeDriveCar.` };
 
-    const logDateStr = log.date;
+    const logDateStr = String(log.date || '').slice(0, 10);
     const startOfDay = new Date(logDateStr + 'T00:00:00.000Z').toISOString();
     const endOfDay = new Date(logDateStr + 'T23:59:59.999Z').toISOString();
 
     const existingDaily = await fleetopsClient.select(
       'daily_logs',
-      `select=id&vehicle_id=eq.${matchVeh.id}&date=gte.${startOfDay}&date=lte.${endOfDay}`
+      `select=id,km_start,km_end&vehicle_id=eq.${matchVeh.id}&date=gte.${startOfDay}&date=lte.${endOfDay}`
     );
 
     if (existingDaily && existingDaily.length > 0) {
-      if (log.kmEnd && log.kmEnd > matchVeh.current_km) {
+      // Si se editaron los kilómetros del turno/diario, actualizar también el registro en PrimeDriveCar
+      await fleetopsClient.update('daily_logs', existingDaily[0].id, {
+        km_start: Number(log.kmStart),
+        km_end: Number(log.kmEnd),
+        km_traveled: Number(log.kmTraveled),
+        ...(log.kmL ? { km_l: Number(log.kmL) } : {}),
+        ...(log.notes ? { notes: log.notes } : {})
+      });
+      if (log.kmEnd && Number(log.kmEnd) > matchVeh.current_km) {
         await fleetopsClient.update('vehicles', matchVeh.id, { current_km: Number(log.kmEnd) });
       }
       // Marcar localmente como sincronizado
@@ -7613,13 +7707,13 @@ export async function syncSingleDailyLogToFleetops(log) {
         localDaily[idx].synced_fleetops = true;
         await saveFleetDailyLogs(localDaily);
       }
-      return { success: true, message: 'El registro diario ya existe en PrimeDriveCar.' };
+      return { success: true, message: 'El registro diario fue actualizado en PrimeDriveCar.' };
     }
 
     await fleetopsClient.insert('daily_logs', {
       id: generateUUID(),
       vehicle_id: matchVeh.id,
-      date: new Date(log.date).toISOString(),
+      date: logDateStr + 'T00:00:00',
       km_start: Number(log.kmStart),
       km_end: Number(log.kmEnd),
       km_traveled: Number(log.kmTraveled),
@@ -7627,7 +7721,7 @@ export async function syncSingleDailyLogToFleetops(log) {
       notes: log.notes || 'Sincronizado automáticamente desde mydeliveryteam'
     });
 
-    if (log.kmEnd && log.kmEnd > matchVeh.current_km) {
+    if (log.kmEnd && Number(log.kmEnd) > matchVeh.current_km) {
       await fleetopsClient.update('vehicles', matchVeh.id, { current_km: Number(log.kmEnd) });
     }
 
@@ -7648,6 +7742,9 @@ export async function syncSingleDailyLogToFleetops(log) {
 
 // Sincroniza todos los repostajes y diarios de km pendientes
 export async function syncAllWithPrimeDriveCar(onProgress) {
+  if (!fleetopsUrl || !fleetopsKey) {
+    await loadFleetopsCredentialsFromSettings();
+  }
   if (!fleetopsUrl || !fleetopsKey) {
     return { success: false, error: 'La conexión con PrimeDriveCar no está inicializada.' };
   }
