@@ -308,12 +308,49 @@ function scheduleSyncFromCloud(changedTable) {
 // suma 1 y el que termina resta 1, así que solo llega a 0 cuando de verdad no hay
 // ningún guardado en curso.
 export let isSaving = 0;
+let pendingSyncAfterSave = false;
+let pendingSyncAfterSaveIncludeTickets = false;
+
+function releaseSavingLock() {
+  isSaving = Math.max(0, isSaving - 1);
+  if (isSaving === 0 && pendingSyncAfterSave) {
+    const inc = pendingSyncAfterSaveIncludeTickets;
+    pendingSyncAfterSave = false;
+    pendingSyncAfterSaveIncludeTickets = false;
+    setTimeout(() => syncFromCloud(inc), 200);
+  }
+}
+
 export function setIsSaving(val) {
   if (val) {
     isSaving++;
   } else {
-    isSaving = Math.max(0, isSaving - 1);
+    releaseSavingLock();
   }
+}
+
+// Candado temporal de 20s por parada recién actualizada (en este dispositivo o por Realtime)
+// para impedir que un syncFromCloud que empezó antes del clic pise el nuevo estado con una copia vieja.
+const recentStatusLocks = new Map();
+const RECENT_STATUS_LOCK_MS = 20000;
+
+function registerRecentStatusLock(ticketId, fields) {
+  if (!ticketId) return;
+  recentStatusLocks.set(String(ticketId), {
+    ...fields,
+    lockedAt: Date.now()
+  });
+}
+
+function getActiveStatusLock(ticketId) {
+  if (!ticketId) return null;
+  const entry = recentStatusLocks.get(String(ticketId));
+  if (!entry) return null;
+  if ((Date.now() - entry.lockedAt) > RECENT_STATUS_LOCK_MS) {
+    recentStatusLocks.delete(String(ticketId));
+    return null;
+  }
+  return entry;
 }
 
 // Fix (fuga de egress): reinitSupabase() se llamaba cada 15s (temporizador) + en cada
@@ -646,26 +683,53 @@ export function setupRealtimeChannel() {
 
     realtimeChannel = supabase
       .channel('delivery-realtime-sync', { config: { broadcast: { self: false } } })
-      // 1. Escuchar cuando un chofer marca una parada (éxito/fallo/pendiente) en tiempo real
+      // 1. Escuchar cuando cualquier rol (Chofer, Coordinador o Superadmin) marca una parada en tiempo real
       .on('broadcast', { event: 'ticket_status_changed' }, (msg) => {
         const payload = msg.payload || msg;
         console.log("⚡ Realtime Broadcast ticket_status_changed recibido:", payload);
         lastRealtimePingOkAt = Date.now();
         if (payload && payload.ticketId) {
           try {
-            const localTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-            const idx = localTickets.findIndex(t => String(t.id) === String(payload.ticketId));
+            const strId = String(payload.ticketId);
+            registerRecentStatusLock(strId, {
+              status: payload.status,
+              failureReason: payload.failureReason,
+              completedLat: payload.completedLat,
+              completedLng: payload.completedLng,
+              completedAt: payload.completedAt,
+              notes: payload.notes,
+              furgoId: payload.furgoId,
+              furgoLabel: payload.furgoLabel,
+              routeName: payload.routeName
+            });
+            const allTickets = getTickets();
+            const idx = allTickets.findIndex(t => t && String(t.id) === strId);
             if (idx !== -1) {
-              localTickets[idx].status = payload.status;
-              if (payload.failureReason !== undefined) localTickets[idx].failureReason = payload.failureReason;
-              if (payload.completedLat !== undefined) localTickets[idx].completedLat = payload.completedLat;
-              if (payload.completedLng !== undefined) localTickets[idx].completedLng = payload.completedLng;
-              if (payload.completedAt !== undefined) localTickets[idx].completedAt = payload.completedAt;
-              if (payload.notes !== undefined) localTickets[idx].notes = payload.notes;
-              if (payload.furgoId !== undefined) localTickets[idx].furgoId = payload.furgoId;
-              if (payload.furgoLabel !== undefined) localTickets[idx].furgoLabel = payload.furgoLabel;
-              if (payload.routeName !== undefined) localTickets[idx].routeName = payload.routeName;
-              safeSaveTickets(localTickets);
+              // No permitir que un evento 'transit' baje una parada que ya está en 'success' o 'failed'
+              const curStatus = allTickets[idx].status;
+              if (payload.status === 'transit' && (curStatus === 'success' || curStatus === 'failed')) {
+                return;
+              }
+              allTickets[idx] = {
+                ...allTickets[idx],
+                status: payload.status,
+                ...(payload.failureReason !== undefined ? { failureReason: payload.failureReason } : {}),
+                ...(payload.completedLat !== undefined ? { completedLat: payload.completedLat } : {}),
+                ...(payload.completedLng !== undefined ? { completedLng: payload.completedLng } : {}),
+                ...(payload.completedAt !== undefined ? { completedAt: payload.completedAt } : {}),
+                ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
+                ...(payload.furgoId !== undefined ? { furgoId: payload.furgoId } : {}),
+                ...(payload.furgoLabel !== undefined ? { furgoLabel: payload.furgoLabel } : {}),
+                ...(payload.routeName !== undefined ? { routeName: payload.routeName } : {})
+              };
+              // Si este dispositivo tenía pendiente solo un reordenamiento o estado viejo, limpiarlo para no revertir la nube
+              if (allTickets[idx]._syncStatus === 'pending' && allTickets[idx]._pendingType !== 'order') {
+                delete allTickets[idx]._syncStatus;
+                delete allTickets[idx]._pendingAt;
+                delete allTickets[idx]._pendingType;
+                delete allTickets[idx]._explicitReopen;
+              }
+              safeSaveTickets(allTickets);
             }
           } catch (e) {
             console.error("Error aplicando ticket_status_changed inmediato:", e);
@@ -851,15 +915,96 @@ export function setupRealtimeChannel() {
           syncShiftsFromCloud().catch(() => {});
           return;
         }
-        if (payload.table === 'delivery_tickets' && payload.eventType === 'DELETE' && payload.old && payload.old.id !== undefined) {
-          const delId = String(payload.old.id);
-          inMemoryHistoricalTickets.delete(delId);
-          inMemoryHistoricalTickets.delete(payload.old.id);
-          try {
-            const localTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-            const filtered = localTickets.filter(t => t && String(t.id) !== delId);
-            safeStorageSet('delivery_tickets', JSON.stringify(filtered));
-          } catch (e) {}
+        if (payload.table === 'delivery_tickets') {
+          if (payload.eventType === 'DELETE' && payload.old && payload.old.id !== undefined) {
+            const delId = String(payload.old.id);
+            inMemoryHistoricalTickets.delete(delId);
+            inMemoryHistoricalTickets.delete(payload.old.id);
+            try {
+              const localTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
+              const filtered = localTickets.filter(t => t && String(t.id) !== delId);
+              safeStorageSet('delivery_tickets', JSON.stringify(filtered));
+              notifySync();
+            } catch (e) {}
+          } else if ((payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') && payload.new && payload.new.id !== undefined) {
+            try {
+              const row = payload.new;
+              const strId = String(row.id);
+              const delSet = getDeletedTicketIdsSet();
+              if (!delSet.has(strId)) {
+                const parsedN = row.notes ? parseTicketNotes(row.notes) : {};
+                const mappedTicket = {
+                  id: strId,
+                  date: row.date,
+                  furgoId: row.furgo_id,
+                  furgoLabel: row.furgo_label,
+                  routeName: row.route_name,
+                  customerName: row.customer_name,
+                  phone: row.phone,
+                  address: row.address,
+                  postcode: row.postcode,
+                  notes: row.notes,
+                  codAmount: row.cod_amount,
+                  provider: row.provider || (Array.isArray(row.tasks) && row.tasks.some(tk => tk.tariffId && String(tk.tariffId).startsWith('DORMITY_')) ? 'dormity' : 'eci'),
+                  source: row.source || parsedN.source || null,
+                  originalRouteLabel: row.original_route_label || parsedN.originalRouteLabel || null,
+                  serviceType: parsedN.serviceType || null,
+                  timeSlot: parsedN.timeSlot || null,
+                  dormityRouteType: row.dormity_route_type || null,
+                  dormityServDiaOption: row.dormity_serv_dia_option || null,
+                  tasks: Array.isArray(row.tasks) ? row.tasks : [],
+                  totalPrice: parseFloat(row.total_price) || 0,
+                  status: row.status,
+                  failureReason: row.failure_reason,
+                  lat: row.lat,
+                  lng: row.lng,
+                  completedLat: row.completed_lat,
+                  completedLng: row.completed_lng,
+                  routeOrder: row.route_order,
+                  createdAt: row.created_at,
+                  createdBy: row.created_by || 'admin'
+                };
+                registerRecentStatusLock(strId, {
+                  status: mappedTicket.status,
+                  failureReason: mappedTicket.failureReason,
+                  completedLat: mappedTicket.completedLat,
+                  completedLng: mappedTicket.completedLng,
+                  completedAt: parsedN.completedAt || null,
+                  notes: mappedTicket.notes,
+                  furgoId: mappedTicket.furgoId,
+                  furgoLabel: mappedTicket.furgoLabel,
+                  routeName: mappedTicket.routeName
+                });
+                const allTickets = getTickets();
+                const idx = allTickets.findIndex(t => t && String(t.id) === strId);
+                if (idx !== -1) {
+                  const prev = allTickets[idx];
+                  // Conservar orden local solo si estaba pendiente exclusivamente un cambio de orden
+                  const nextOrder = (prev._syncStatus === 'pending' && prev._pendingType === 'order')
+                    ? prev.routeOrder
+                    : mappedTicket.routeOrder;
+                  allTickets[idx] = {
+                    ...prev,
+                    ...mappedTicket,
+                    routeOrder: nextOrder
+                  };
+                  if (prev._syncStatus === 'pending' && prev._pendingType !== 'order') {
+                    delete allTickets[idx]._syncStatus;
+                    delete allTickets[idx]._pendingAt;
+                    delete allTickets[idx]._pendingType;
+                    delete allTickets[idx]._explicitReopen;
+                  }
+                } else {
+                  allTickets.push(mappedTicket);
+                }
+                safeSaveTickets(allTickets);
+                notifySync();
+                return;
+              }
+            } catch (e) {
+              console.warn("Error aplicando postgres_changes directo de delivery_tickets:", e);
+            }
+          }
         }
         scheduleSyncFromCloud(payload.table);
       })
@@ -1355,12 +1500,11 @@ export async function syncShiftsFromCloud(retriesLeft = 2) {
 export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
   if (!supabase) return;
   if (isSaving > 0) {
-    // Fix: antes, si justo en ese momento había un guardado en curso, este ciclo de
-    // sincronización se abortaba sin más — no se perdía solo esa vez, se perdía del
-    // todo, sin reintento ni aviso. Ahora reprogramamos un reintento corto (hasta 3
-    // veces) en vez de descartarlo directamente.
+    // Encolar sincronización garantizada justo al terminar el guardado activo, sin descartarla nunca
+    pendingSyncAfterSave = true;
+    if (includeTickets) pendingSyncAfterSaveIncludeTickets = true;
     if (retriesLeft > 0) {
-      setTimeout(() => syncFromCloud(includeTickets, retriesLeft - 1), 2000);
+      setTimeout(() => syncFromCloud(includeTickets, retriesLeft - 1), 1500);
     }
     return;
   }
@@ -1414,55 +1558,161 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
     }
 
     // 0b. Empujar a Supabase cualquier ticket o turno pendiente local (_syncStatus === 'pending')
-    // que haya quedado en cola, EXCLUYENDO estrictamente cualquier ID que haya sido eliminado.
+    // que haya quedado en cola, EXCLUYENDO estrictamente cualquier ID eliminado y respetando la
+    // regla anti-regresión: un dispositivo con caché vieja NUNCA puede bajar una parada que ya
+    // esté en 'success' o 'failed' en la nube a 'pending' ni 'transit' (salvo reapertura explícita).
     try {
       const delSetForPrePush = getDeletedTicketIdsSet();
-      const allLocalBeforePush = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
+      const allLocalBeforePush = getTickets();
       const localPendingTickets = allLocalBeforePush.filter(
         t => t && t._syncStatus === 'pending' && !delSetForPrePush.has(String(t.id))
       );
       if (localPendingTickets.length > 0) {
-        const formattedPending = localPendingTickets.map(t => ({
-          id: t.id,
-          date: t.date,
-          furgo_id: t.furgoId,
-          furgo_label: t.furgoLabel,
-          route_name: t.routeName,
-          customer_name: t.customerName,
-          phone: t.phone,
-          address: t.address,
-          postcode: t.postcode,
-          notes: t.notes,
-          cod_amount: t.codAmount,
-          tasks: Array.isArray(t.tasks) ? t.tasks : [],
-          total_price: t.totalPrice,
-          status: t.status,
-          failure_reason: t.failureReason || '',
-          lat: t.lat,
-          lng: t.lng,
-          completed_lat: t.completedLat,
-          completed_lng: t.completedLng,
-          route_order: t.routeOrder,
-          created_at: t.createdAt,
-          created_by: t.createdBy || 'admin',
-          dormity_route_type: t.dormityRouteType || null,
-          dormity_serv_dia_option: t.dormityServDiaOption || null
-        }));
-        const { error: pushTicketsErr } = await supabase.from('delivery_tickets').upsert(formattedPending);
-        if (!pushTicketsErr) {
-          const uploadedIds = new Set(localPendingTickets.map(t => String(t.id)));
-          const currentLocal = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-          const cleanedLocal = currentLocal
+        const orderOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'order');
+        const routeNameOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'route_name');
+        const gpsOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'gps');
+        const fullOrStatusTickets = localPendingTickets.filter(
+          t => t._pendingType !== 'order' && t._pendingType !== 'route_name' && t._pendingType !== 'gps'
+        );
+
+        const successfullyPushedIds = new Set();
+
+        // Subir cambios parciales de orden sin tocar jamás status ni notes
+        if (orderOnlyTickets.length > 0) {
+          const orderRes = await Promise.all(
+            orderOnlyTickets.map(t =>
+              supabase.from('delivery_tickets').update({ route_order: t.routeOrder }).eq('id', String(t.id))
+            )
+          );
+          orderOnlyTickets.forEach((t, idx) => {
+            if (!orderRes[idx]?.error) successfullyPushedIds.add(String(t.id));
+          });
+        }
+
+        // Subir cambios parciales de nombre de ruta sin tocar status
+        if (routeNameOnlyTickets.length > 0) {
+          const rnRes = await Promise.all(
+            routeNameOnlyTickets.map(t =>
+              supabase.from('delivery_tickets').update({ route_name: t.routeName }).eq('id', String(t.id))
+            )
+          );
+          routeNameOnlyTickets.forEach((t, idx) => {
+            if (!rnRes[idx]?.error) successfullyPushedIds.add(String(t.id));
+          });
+        }
+
+        // Subir cambios parciales de coordenadas GPS de entrega sin tocar status
+        if (gpsOnlyTickets.length > 0) {
+          const gpsRes = await Promise.all(
+            gpsOnlyTickets.map(t =>
+              supabase.from('delivery_tickets').update({
+                completed_lat: t.completedLat ?? null,
+                completed_lng: t.completedLng ?? null
+              }).eq('id', String(t.id))
+            )
+          );
+          gpsOnlyTickets.forEach((t, idx) => {
+            if (!gpsRes[idx]?.error) successfullyPushedIds.add(String(t.id));
+          });
+        }
+
+        if (fullOrStatusTickets.length > 0) {
+          // Consultar estado actual en Supabase de estos IDs para no degradar 'success'/'failed'
+          const checkIds = fullOrStatusTickets.map(t => String(t.id));
+          const cloudStateById = new Map();
+          try {
+            const { data: existingRows } = await supabase
+              .from('delivery_tickets')
+              .select('id, status, notes, failure_reason, completed_lat, completed_lng, furgo_id, furgo_label, route_name')
+              .in('id', checkIds);
+            if (Array.isArray(existingRows)) {
+              existingRows.forEach(r => { if (r && r.id !== undefined) cloudStateById.set(String(r.id), r); });
+            }
+          } catch (_) {}
+
+          const statusOnlyList = fullOrStatusTickets.filter(t => t._pendingType === 'status' && cloudStateById.has(String(t.id)));
+          const upsertList = fullOrStatusTickets.filter(t => !(t._pendingType === 'status' && cloudStateById.has(String(t.id))));
+
+          if (statusOnlyList.length > 0) {
+            for (const t of statusOnlyList) {
+              const cloudRow = cloudStateById.get(String(t.id));
+              const cloudFinal = cloudRow && (cloudRow.status === 'success' || cloudRow.status === 'failed');
+              const localNonFinal = !t.status || t.status === 'pending' || t.status === 'transit';
+              if (cloudFinal && localNonFinal && !t._explicitReopen) {
+                // La nube ya tiene la parada completada; descartamos la degradación vieja
+                successfullyPushedIds.add(String(t.id));
+                continue;
+              }
+              const { error: stErr } = await supabase
+                .from('delivery_tickets')
+                .update({
+                  status: t.status,
+                  failure_reason: t.failureReason || '',
+                  notes: t.notes || '',
+                  completed_lat: t.completedLat ?? cloudRow?.completed_lat ?? null,
+                  completed_lng: t.completedLng ?? cloudRow?.completed_lng ?? null,
+                  furgo_id: t.furgoId,
+                  furgo_label: t.furgoLabel,
+                  route_name: t.routeName
+                })
+                .eq('id', String(t.id));
+              if (!stErr) successfullyPushedIds.add(String(t.id));
+            }
+          }
+
+          if (upsertList.length > 0) {
+            const formattedPending = upsertList.map(t => {
+              const cloudRow = cloudStateById.get(String(t.id));
+              const cloudFinal = cloudRow && (cloudRow.status === 'success' || cloudRow.status === 'failed');
+              const localNonFinal = !t.status || t.status === 'pending' || t.status === 'transit';
+              const preserveCloudCompletion = Boolean(cloudFinal && localNonFinal && !t._explicitReopen);
+              return {
+                id: t.id,
+                date: t.date,
+                furgo_id: preserveCloudCompletion ? (cloudRow.furgo_id || t.furgoId) : t.furgoId,
+                furgo_label: preserveCloudCompletion ? (cloudRow.furgo_label || t.furgoLabel) : t.furgoLabel,
+                route_name: preserveCloudCompletion ? (cloudRow.route_name || t.routeName) : t.routeName,
+                customer_name: t.customerName,
+                phone: t.phone,
+                address: t.address,
+                postcode: t.postcode,
+                notes: preserveCloudCompletion ? (cloudRow.notes || t.notes) : t.notes,
+                cod_amount: t.codAmount,
+                tasks: Array.isArray(t.tasks) ? t.tasks : [],
+                total_price: t.totalPrice,
+                status: preserveCloudCompletion ? cloudRow.status : t.status,
+                failure_reason: preserveCloudCompletion ? (cloudRow.failure_reason || '') : (t.failureReason || ''),
+                lat: t.lat,
+                lng: t.lng,
+                completed_lat: preserveCloudCompletion ? (cloudRow.completed_lat ?? t.completedLat) : t.completedLat,
+                completed_lng: preserveCloudCompletion ? (cloudRow.completed_lng ?? t.completedLng) : t.completedLng,
+                route_order: t.routeOrder,
+                created_at: t.createdAt,
+                created_by: t.createdBy || 'admin',
+                dormity_route_type: t.dormityRouteType || null,
+                dormity_serv_dia_option: t.dormityServDiaOption || null
+              };
+            });
+            const { error: pushTicketsErr } = await supabase.from('delivery_tickets').upsert(formattedPending);
+            if (!pushTicketsErr) {
+              upsertList.forEach(t => successfullyPushedIds.add(String(t.id)));
+            }
+          }
+        }
+
+        if (successfullyPushedIds.size > 0) {
+          const currentAll = getTickets();
+          const cleanedLocal = currentAll
             .filter(t => t && !delSetForPrePush.has(String(t.id)))
             .map(t => {
-              if (t && t._syncStatus === 'pending' && uploadedIds.has(String(t.id))) {
-                const { _syncStatus, _pendingAt, ...rest } = t;
+              if (t && t._syncStatus === 'pending' && successfullyPushedIds.has(String(t.id))) {
+                const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
                 return rest;
               }
               return t;
             });
           safeSaveTickets(cleanedLocal);
-          broadcastRealtimeEvent('tickets_updated', { count: localPendingTickets.length, timestamp: Date.now() });
+          broadcastRealtimeEvent('tickets_updated', { count: successfullyPushedIds.size, timestamp: Date.now() });
         }
       }
     } catch (pushTErr) {
@@ -1741,11 +1991,8 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
         };
       });
 
-      // Offline-First reconciliation: merge cloud tickets with pending local tickets
-      let localCurrent = [];
-      try {
-        localCurrent = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-      } catch (e) {}
+      // Offline-First reconciliation: merge cloud tickets with pending local tickets (localStorage + RAM)
+      let localCurrent = getTickets();
 
       const deletedStrSet = getDeletedTicketIdsSet();
       const stillPendingDeleteIds = cloudTickets.filter(t => t && deletedStrSet.has(String(t.id))).map(t => String(t.id));
@@ -1772,27 +2019,98 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
       localCurrent.forEach(t => { if (t && t.id !== undefined && t.id !== null && !deletedStrSet.has(String(t.id))) localById[String(t.id)] = t; });
 
       const mergedTickets = filteredCloud.map(cloudT => {
-        const localT = localById[String(cloudT.id)];
-        if (!localT) return cloudT;
+        const strId = String(cloudT.id);
+        let baseCloud = cloudT;
 
-        if (isFreshPending(localT)) return localT;
+        // Proteger cambios de estado recién confirmados (<20s) frente a una lectura en vuelo anterior
+        const activeLock = getActiveStatusLock(strId);
+        if (activeLock && activeLock.status && baseCloud.status !== activeLock.status) {
+          const cloudAlreadyFinal = baseCloud.status === 'success' || baseCloud.status === 'failed';
+          const lockIsTransit = activeLock.status === 'transit';
+          if (!(cloudAlreadyFinal && lockIsTransit)) {
+            baseCloud = {
+              ...baseCloud,
+              status: activeLock.status,
+              ...(activeLock.failureReason !== undefined ? { failureReason: activeLock.failureReason } : {}),
+              ...(activeLock.completedLat !== undefined && activeLock.completedLat !== null ? { completedLat: activeLock.completedLat } : {}),
+              ...(activeLock.completedLng !== undefined && activeLock.completedLng !== null ? { completedLng: activeLock.completedLng } : {}),
+              ...(activeLock.notes !== undefined ? { notes: activeLock.notes } : {}),
+              ...(activeLock.furgoId ? { furgoId: activeLock.furgoId } : {}),
+              ...(activeLock.furgoLabel ? { furgoLabel: activeLock.furgoLabel } : {}),
+              ...(activeLock.routeName ? { routeName: activeLock.routeName } : {})
+            };
+          }
+        }
 
-        if (cloudT.routeOrder !== undefined && cloudT.routeOrder !== null) {
-          return cloudT;
+        const localT = localById[strId];
+        if (!localT) return baseCloud;
+
+        if (isFreshPending(localT)) {
+          if (localT._pendingType === 'order') {
+            return {
+              ...baseCloud,
+              routeOrder: localT.routeOrder,
+              _syncStatus: 'pending',
+              _pendingType: 'order',
+              _pendingAt: localT._pendingAt
+            };
+          }
+          if (localT._pendingType === 'route_name') {
+            return {
+              ...baseCloud,
+              routeName: localT.routeName,
+              _syncStatus: 'pending',
+              _pendingType: 'route_name',
+              _pendingAt: localT._pendingAt
+            };
+          }
+          if (localT._pendingType === 'gps') {
+            return {
+              ...baseCloud,
+              completedLat: localT.completedLat ?? baseCloud.completedLat,
+              completedLng: localT.completedLng ?? baseCloud.completedLng,
+              _syncStatus: 'pending',
+              _pendingType: 'gps',
+              _pendingAt: localT._pendingAt
+            };
+          }
+          // Regla anti-regresión: si en la nube ya está en 'success' o 'failed' y en local estaba 'pending'/'transit'
+          // sin reapertura explícita, prevalece el estado completado de la nube.
+          const cloudFinal = baseCloud.status === 'success' || baseCloud.status === 'failed';
+          const localNonFinal = !localT.status || localT.status === 'pending' || localT.status === 'transit';
+          if (cloudFinal && localNonFinal && !localT._explicitReopen) {
+            return {
+              ...localT,
+              status: baseCloud.status,
+              failureReason: baseCloud.failureReason,
+              notes: baseCloud.notes || localT.notes,
+              completedLat: baseCloud.completedLat ?? localT.completedLat,
+              completedLng: baseCloud.completedLng ?? localT.completedLng,
+              furgoId: baseCloud.furgoId || localT.furgoId,
+              furgoLabel: baseCloud.furgoLabel || localT.furgoLabel,
+              routeName: baseCloud.routeName || localT.routeName
+            };
+          }
+          return localT;
+        }
+
+        if (baseCloud.routeOrder !== undefined && baseCloud.routeOrder !== null) {
+          return baseCloud;
         }
 
         if (localT.routeOrder !== undefined && localT.routeOrder !== null) {
-          return { ...cloudT, routeOrder: localT.routeOrder };
+          return { ...baseCloud, routeOrder: localT.routeOrder };
         }
 
-        return cloudT;
+        return baseCloud;
       });
 
       pendingLocal.forEach(localT => {
         if (deletedStrSet.has(String(localT.id))) return;
         const cloudIndex = mergedTickets.findIndex(t => String(t.id) === String(localT.id));
         if (cloudIndex !== -1) {
-          mergedTickets[cloudIndex] = localT;
+          // Ya reconciliado con reglas anti-regresión en el map superior
+          return;
         } else {
           // Solo insertar un ticket local que no está en la nube si fue creado hace menos de 30 minutos
           // (evita que un ticket antiguo que fue borrado en otro móvil mientras no existía su registro
@@ -3076,6 +3394,11 @@ export function getInMemoryHistoricalTickets() {
   return Array.from(inMemoryHistoricalTickets.values());
 }
 
+export function clearInMemoryHistoricalTickets() {
+  inMemoryHistoricalTickets.clear();
+  recentStatusLocks.clear();
+}
+
 export function safeSaveTickets(tickets) {
   if (!Array.isArray(tickets)) return false;
   
@@ -3270,67 +3593,95 @@ export async function saveTickets(tickets) {
   const delSet = getDeletedTicketIdsSet();
   const cleanTickets = Array.isArray(tickets) ? tickets.filter(t => t && !delSet.has(String(t.id))) : [];
   safeSaveTickets(cleanTickets);
-  // Fix: antes esta función nunca informaba a quien la llamaba si el guardado en la
-  // nube realmente funcionó o falló (siempre "terminaba bien" aunque solo hubiera
-  // guardado en local) — devuelve ahora {success, error} para que el que llama pueda
-  // avisar de verdad al usuario en vez de asumir éxito.
   if (supabase) {
-    isSaving++; // contador, no booleano (ver comentario junto a la declaración de isSaving)
+    isSaving++;
     try {
       const freshDelSet = getDeletedTicketIdsSet();
       let pendingTickets = cleanTickets.filter(t => t && t._syncStatus === 'pending' && !freshDelSet.has(String(t.id)));
 
       if (pendingTickets.length === 0) {
-        return { success: true }; // nada que subir; el finally de abajo igualmente libera isSaving
+        return { success: true };
       }
 
-      const formatted = pendingTickets.map(t => ({
-        id: t.id,
-        date: t.date,
-        furgo_id: t.furgoId,
-        furgo_label: t.furgoLabel,
-        route_name: t.routeName,
-        customer_name: t.customerName,
-        phone: t.phone,
-        address: t.address,
-        postcode: t.postcode,
-        notes: t.notes,
-        cod_amount: t.codAmount,
-        tasks: Array.isArray(t.tasks) ? t.tasks : [],
-        total_price: t.totalPrice,
-        status: t.status,
-        failure_reason: t.failureReason || '',
-        lat: t.lat,
-        lng: t.lng,
-        completed_lat: t.completedLat,
-        completed_lng: t.completedLng,
-        route_order: t.routeOrder,
-        created_at: t.createdAt,
-        created_by: t.createdBy || 'admin',
-        // Fix: sin estas dos columnas, la corrección de un tipo de ruta Dormity
-        // equivocado (p. ej. "Tienda" en vez de "Cercanía") solo se guardaba en
-        // el dispositivo donde se hizo la corrección — si el chofer creó los
-        // tickets desde su móvil y el admin corrige después desde otro
-        // dispositivo, la restauración nunca tenía nada que recuperar.
-        dormity_route_type: t.dormityRouteType || null,
-        dormity_serv_dia_option: t.dormityServDiaOption || null
-      }));
-      const { error } = await supabase.from('delivery_tickets').upsert(formatted);
-      if (error) {
-        console.error("Supabase upsert failed in saveTickets:", error);
-        return { success: false, error };
+      // Evitar que un upsert completo desde una caché desactualizada baje una parada que en Supabase
+      // ya está en 'success' o 'failed' a 'pending' o 'transit' (salvo reapertura explícita).
+      const candidateDowngradeIds = pendingTickets
+        .filter(t => (!t.status || t.status === 'pending' || t.status === 'transit') && !t._explicitReopen)
+        .map(t => String(t.id));
+      const cloudCompletedById = new Map();
+      if (candidateDowngradeIds.length > 0) {
+        try {
+          const { data: existingRows } = await supabase
+            .from('delivery_tickets')
+            .select('id, status, notes, failure_reason, completed_lat, completed_lng')
+            .in('id', candidateDowngradeIds);
+          if (Array.isArray(existingRows)) {
+            existingRows.forEach(r => {
+              if (r && (r.status === 'success' || r.status === 'failed')) {
+                cloudCompletedById.set(String(r.id), r);
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
+      const formatted = pendingTickets.map(t => {
+        const cloudFinal = cloudCompletedById.get(String(t.id));
+        return {
+          id: t.id,
+          date: t.date,
+          furgo_id: t.furgoId,
+          furgo_label: t.furgoLabel,
+          route_name: t.routeName,
+          customer_name: t.customerName,
+          phone: t.phone,
+          address: t.address,
+          postcode: t.postcode,
+          notes: cloudFinal ? (cloudFinal.notes || t.notes) : t.notes,
+          cod_amount: t.codAmount,
+          tasks: Array.isArray(t.tasks) ? t.tasks : [],
+          total_price: t.totalPrice,
+          status: cloudFinal ? cloudFinal.status : t.status,
+          failure_reason: cloudFinal ? (cloudFinal.failure_reason || '') : (t.failureReason || ''),
+          lat: t.lat,
+          lng: t.lng,
+          completed_lat: cloudFinal ? (cloudFinal.completed_lat ?? t.completedLat) : t.completedLat,
+          completed_lng: cloudFinal ? (cloudFinal.completed_lng ?? t.completedLng) : t.completedLng,
+          route_order: t.routeOrder,
+          created_at: t.createdAt,
+          created_by: t.createdBy || 'admin',
+          dormity_route_type: t.dormityRouteType || null,
+          dormity_serv_dia_option: t.dormityServDiaOption || null
+        };
+      });
+
+      const { data: upsertedRows, error } = await supabase
+        .from('delivery_tickets')
+        .upsert(formatted)
+        .select('id');
+
+      if (error || (formatted.length > 0 && (!upsertedRows || upsertedRows.length === 0))) {
+        const effectiveErr = error || new Error('Supabase no confirmó el guardado de las paradas (0 filas devueltas)');
+        console.error("Supabase upsert failed in saveTickets:", effectiveErr);
+        return { success: false, error: effectiveErr };
       } else {
-        // Fix C-6: limpiar _syncStatus SOLO en los tickets que acabamos de subir
-        // (identificados por su id). Antes se limpiaba en TODOS los tickets con
-        // _syncStatus:'pending', lo que destruía el flag de tickets editados
-        // simultáneamente en otro dispositivo o pestaña — esos cambios nunca
-        // llegaban a Supabase y se perdían silenciosamente.
         try {
           const uploadedIds = new Set(pendingTickets.map(t => String(t.id)));
-          const currentLocal = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-          const updatedLocal = currentLocal.map(t => {
+          const currentAll = getTickets();
+          const updatedLocal = currentAll.map(t => {
             if (t && t._syncStatus === 'pending' && uploadedIds.has(String(t.id))) {
-              const { _syncStatus, _pendingAt, ...rest } = t;
+              const cloudFinal = cloudCompletedById.get(String(t.id));
+              const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
+              if (cloudFinal) {
+                return {
+                  ...rest,
+                  status: cloudFinal.status,
+                  failureReason: cloudFinal.failure_reason || '',
+                  notes: cloudFinal.notes || rest.notes,
+                  completedLat: cloudFinal.completed_lat ?? rest.completedLat,
+                  completedLng: cloudFinal.completed_lng ?? rest.completedLng
+                };
+              }
               return rest;
             }
             return t;
@@ -3339,22 +3690,185 @@ export async function saveTickets(tickets) {
         } catch (e) {
           console.error("Error clearing local sync status:", e);
         }
-        broadcastRealtimeEvent('tickets_updated', {
+        await broadcastRealtimeEvent('tickets_updated', {
           count: pendingTickets.length,
           timestamp: Date.now()
         });
+        notifySync();
         return { success: true };
       }
     } catch (e) {
       console.error("Error saving tickets to Supabase:", e);
       return { success: false, error: e };
     } finally {
-      setTimeout(() => {
-        isSaving = Math.max(0, isSaving - 1);
-      }, 1500);
+      releaseSavingLock();
     }
   }
   return { success: true };
+}
+
+// Actualiza ÚNICAMENTE la columna route_order de las paradas indicadas en Supabase y en local.
+// Impide que reordenar o auto-optimizar una ruta desde cualquier dispositivo pise jamás el status
+// ('success' / 'failed') que otro usuario (Superadmin, Coordinador o Chofer) haya guardado.
+export async function updateTicketsRouteOrder(orderUpdates) {
+  if (!Array.isArray(orderUpdates) || orderUpdates.length === 0) return { success: true };
+  const orderMap = new Map();
+  orderUpdates.forEach(item => {
+    if (item && item.id !== undefined && item.id !== null) {
+      orderMap.set(String(item.id), Number(item.routeOrder));
+    }
+  });
+  if (orderMap.size === 0) return { success: true };
+
+  const allCurrent = getTickets();
+  const now = Date.now();
+  const locallyUpdated = allCurrent.map(t => {
+    if (t && orderMap.has(String(t.id))) {
+      return {
+        ...t,
+        routeOrder: orderMap.get(String(t.id)),
+        _syncStatus: 'pending',
+        _pendingType: 'order',
+        _pendingAt: now
+      };
+    }
+    return t;
+  });
+  safeSaveTickets(locallyUpdated);
+
+  if (!supabase) return { success: true };
+
+  isSaving++;
+  try {
+    const entries = Array.from(orderMap.entries());
+    const succeededIds = new Set();
+    let anyError = null;
+    const chunkSize = 15;
+    for (let i = 0; i < entries.length; i += chunkSize) {
+      const slice = entries.slice(i, i + chunkSize);
+      const resList = await Promise.all(
+        slice.map(([id, ord]) =>
+          supabase.from('delivery_tickets').update({ route_order: ord }).eq('id', id)
+        )
+      );
+      resList.forEach((res, idx) => {
+        if (res.error) {
+          anyError = anyError || res.error;
+        } else {
+          succeededIds.add(slice[idx][0]);
+        }
+      });
+    }
+
+    if (succeededIds.size > 0) {
+      const afterAll = getTickets().map(t => {
+        if (t && t._syncStatus === 'pending' && t._pendingType === 'order' && succeededIds.has(String(t.id))) {
+          const { _syncStatus, _pendingAt, _pendingType, ...rest } = t;
+          return rest;
+        }
+        return t;
+      });
+      safeSaveTickets(afterAll);
+      await broadcastRealtimeEvent('tickets_updated', { count: succeededIds.size, timestamp: Date.now() });
+      notifySync();
+    }
+    return anyError ? { success: false, error: anyError } : { success: true };
+  } catch (err) {
+    console.error('Error en updateTicketsRouteOrder:', err);
+    return { success: false, error: err };
+  } finally {
+    releaseSavingLock();
+  }
+}
+
+// Actualiza ÚNICAMENTE la columna route_name de todas las paradas de un día/furgoneta sin tocar status.
+export async function updateTicketsRouteName(furgoId, date, newRouteName) {
+  if (!furgoId || !date || !newRouteName) return { success: false };
+  const now = Date.now();
+  const targetIds = new Set();
+  const updatedLocal = getTickets().map(t => {
+    if (t && t.furgoId === furgoId && t.date === date) {
+      targetIds.add(String(t.id));
+      return {
+        ...t,
+        routeName: newRouteName,
+        _syncStatus: 'pending',
+        _pendingType: 'route_name',
+        _pendingAt: now
+      };
+    }
+    return t;
+  });
+  safeSaveTickets(updatedLocal);
+
+  if (!supabase || targetIds.size === 0) return { success: true };
+
+  isSaving++;
+  try {
+    const { error } = await supabase
+      .from('delivery_tickets')
+      .update({ route_name: newRouteName })
+      .eq('furgo_id', furgoId)
+      .eq('date', date);
+    if (error) {
+      return { success: false, error };
+    }
+    const cleaned = getTickets().map(t => {
+      if (t && t._syncStatus === 'pending' && t._pendingType === 'route_name' && targetIds.has(String(t.id))) {
+        const { _syncStatus, _pendingAt, _pendingType, ...rest } = t;
+        return rest;
+      }
+      return t;
+    });
+    safeSaveTickets(cleaned);
+    await broadcastRealtimeEvent('tickets_updated', { count: targetIds.size, timestamp: Date.now() });
+    notifySync();
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err };
+  } finally {
+    releaseSavingLock();
+  }
+}
+
+// Adjunta coordenadas GPS de finalización en segundo plano tocando SOLO completed_lat y completed_lng.
+export async function updateTicketCompletedGps(ticketId, latitude, longitude) {
+  if (!ticketId || latitude == null || longitude == null) return { success: false };
+  const strId = String(ticketId);
+  const all = getTickets();
+  const idx = all.findIndex(t => t && String(t.id) === strId);
+  if (idx !== -1) {
+    all[idx] = {
+      ...all[idx],
+      completedLat: latitude,
+      completedLng: longitude,
+      ...(all[idx]._syncStatus === 'pending'
+        ? {}
+        : { _syncStatus: 'pending', _pendingType: 'gps', _pendingAt: Date.now() })
+    };
+    safeSaveTickets(all);
+  }
+  if (!supabase) return { success: true };
+  try {
+    const { error } = await supabase
+      .from('delivery_tickets')
+      .update({ completed_lat: latitude, completed_lng: longitude })
+      .eq('id', strId);
+    if (!error) {
+      const cleaned = getTickets().map(t => {
+        if (t && String(t.id) === strId && t._syncStatus === 'pending' && t._pendingType === 'gps') {
+          const { _syncStatus, _pendingAt, _pendingType, ...rest } = t;
+          return rest;
+        }
+        return t;
+      });
+      safeSaveTickets(cleaned);
+      return { success: true };
+    }
+    return { success: false, error };
+  } catch (err) {
+    return { success: false, error: err };
+  }
 }
 
 export function getDormityTariffs() {
@@ -3886,104 +4400,227 @@ export async function updateTicket(updatedTicket) {
   return { success: false, error: new Error('Ticket no encontrado'), ticket: null };
 }
 
-// Actualizar el estado de un ticket
-export async function updateTicketStatus(ticketId, status, failureReason = '', completedLat = null, completedLng = null) {
+// Actualizar el estado de un ticket de forma atómica y verificada en Supabase
+export async function updateTicketStatus(ticketId, status, failureReason = '', completedLat = null, completedLng = null, options = {}) {
+  const strId = String(ticketId);
+  const explicitReopen = Boolean(options && options.explicitReopen);
   const tickets = getTickets();
-  const index = tickets.findIndex(t => String(t.id) === String(ticketId));
-  if (index !== -1) {
-    const activeDriverIdBeforeStatus = tickets[index].furgoId;
-    tickets[index].status = status;
-    if (status === 'failed') {
-      tickets[index].failureReason = failureReason;
-    } else {
-      delete tickets[index].failureReason;
-    }
-    if (completedLat !== null && completedLng !== null) {
-      tickets[index].completedLat = completedLat;
-      tickets[index].completedLng = completedLng;
-    }
-
-    if (status === 'success' || status === 'failed') {
-      const parsed = parseTicketNotes(tickets[index].notes);
-      if (!parsed.completedAt) {
-        const completedAt = new Date().toISOString();
-        tickets[index].completedAt = completedAt;
-        tickets[index].notes = encodeTicketNotes(
-          parsed.timeSlot,
-          parsed.estimatedDuration,
-          parsed.cleanNotes,
-          parsed.driverObservations,
-          parsed.failedChargeType,
-          tickets[index].originalRouteLabel || parsed.originalRouteLabel,
-          completedAt,
-          tickets[index].source || parsed.source,
-          tickets[index].serviceType || parsed.serviceType
-        );
-      } else {
-        tickets[index].completedAt = parsed.completedAt;
-      }
-    } else {
-      delete tickets[index].completedAt;
-      const parsed = parseTicketNotes(tickets[index].notes);
-      tickets[index].notes = encodeTicketNotes(
-        parsed.timeSlot,
-        parsed.estimatedDuration,
-        parsed.cleanNotes,
-        parsed.driverObservations,
-        parsed.failedChargeType,
-        tickets[index].originalRouteLabel || parsed.originalRouteLabel,
-        '',
-        tickets[index].source || parsed.source,
-        tickets[index].serviceType || parsed.serviceType
-      );
-    }
-
-    // Auto-reassignment if finalized (success or failed) and has [Ruta Original: XXX] in notes or ticket.originalRouteLabel
-    const notesStr = tickets[index].notes || '';
-    const routeMatch = notesStr.match(/\[Ruta Original:\s*([^\]]+)\]/i);
-    const origLabel = tickets[index].originalRouteLabel || (routeMatch ? routeMatch[1].trim() : null);
-    if ((status === 'success' || status === 'failed') && origLabel) {
-      const users = JSON.parse(localStorage.getItem('delivery_users')) || [];
-      const targetUser = users.find(u => 
-        u.label.toLowerCase() === origLabel.toLowerCase() || 
-        u.username.toLowerCase() === origLabel.toLowerCase()
-      );
-      if (targetUser) {
-        const helperUser = users.find(u => u.id === tickets[index].furgoId);
-        const helperLabel = helperUser ? helperUser.label : tickets[index].furgoId;
-        tickets[index].notes = `${notesStr} (Auxilio realizado por ${helperLabel})`.trim();
-        tickets[index].furgoId = targetUser.id;
-        tickets[index].furgoLabel = targetUser.label;
-        tickets[index].routeName = `Ruta ${targetUser.label} (${tickets[index].date})`;
-      }
-    }
-
-    tickets[index]._syncStatus = 'pending';
-    tickets[index]._pendingAt = Date.now();
-    // Guardar primero en localStorage de forma síncrona e inmediata
-    safeSaveTickets(tickets);
-    // Si la parada se acaba de finalizar (éxito o fallo), limpiar telemetría de navegación en ruta
-    if ((status === 'success' || status === 'failed') && activeDriverIdBeforeStatus) {
-      updateDriverNavigationTarget(activeDriverIdBeforeStatus, null);
-    }
-    // Emitir Broadcast inmediatamente para actualización instantánea en dispositivos abiertos
-    broadcastRealtimeEvent('ticket_status_changed', {
-      ticketId: String(ticketId),
-      status,
-      failureReason: tickets[index].failureReason || '',
-      completedLat: tickets[index].completedLat || null,
-      completedLng: tickets[index].completedLng || null,
-      completedAt: tickets[index].completedAt || null,
-      notes: tickets[index].notes || '',
-      furgoId: tickets[index].furgoId,
-      furgoLabel: tickets[index].furgoLabel,
-      routeName: tickets[index].routeName
-    });
-    // Persistir en Supabase (si se corta por paso a segundo plano, queda con _syncStatus='pending' y se sube al reabrir)
-    await saveTickets(tickets);
-    return tickets[index];
+  const index = tickets.findIndex(t => t && String(t.id) === strId);
+  if (index === -1) {
+    return { success: false, error: new Error('Parada no encontrada en memoria'), ticket: null };
   }
-  return null;
+
+  // Protección anti-regresión: 'transit' (Navegar) jamás puede degradar una parada ya entregada o fallida
+  if (status === 'transit' && (tickets[index].status === 'success' || tickets[index].status === 'failed')) {
+    return { success: true, skipped: true, ticket: tickets[index] };
+  }
+
+  const activeDriverIdBeforeStatus = tickets[index].furgoId;
+  tickets[index] = { ...tickets[index], status };
+  if (status === 'failed') {
+    tickets[index].failureReason = failureReason;
+  } else {
+    delete tickets[index].failureReason;
+  }
+  if (completedLat !== null && completedLng !== null) {
+    tickets[index].completedLat = completedLat;
+    tickets[index].completedLng = completedLng;
+  }
+
+  if (status === 'success' || status === 'failed') {
+    const parsed = parseTicketNotes(tickets[index].notes);
+    const completedAt = parsed.completedAt || new Date().toISOString();
+    tickets[index].completedAt = completedAt;
+    tickets[index].notes = encodeTicketNotes(
+      parsed.timeSlot,
+      parsed.estimatedDuration,
+      parsed.cleanNotes,
+      parsed.driverObservations,
+      parsed.failedChargeType,
+      tickets[index].originalRouteLabel || parsed.originalRouteLabel,
+      completedAt,
+      tickets[index].source || parsed.source,
+      tickets[index].serviceType || parsed.serviceType
+    );
+  } else if (status === 'pending') {
+    delete tickets[index].completedAt;
+    const parsed = parseTicketNotes(tickets[index].notes);
+    tickets[index].notes = encodeTicketNotes(
+      parsed.timeSlot,
+      parsed.estimatedDuration,
+      parsed.cleanNotes,
+      parsed.driverObservations,
+      parsed.failedChargeType,
+      tickets[index].originalRouteLabel || parsed.originalRouteLabel,
+      '',
+      tickets[index].source || parsed.source,
+      tickets[index].serviceType || parsed.serviceType
+    );
+  }
+  // Nota: si status === 'transit', NO reescribimos ni borramos completedAt de notes.
+
+  // Auto-reasignación al chofer original si era un apoyo y acaba de finalizarse (success o failed)
+  const notesStr = tickets[index].notes || '';
+  const routeMatch = notesStr.match(/\[Ruta Original:\s*([^\]]+)\]/i);
+  const origLabel = tickets[index].originalRouteLabel || (routeMatch ? routeMatch[1].trim() : null);
+  if ((status === 'success' || status === 'failed') && origLabel) {
+    const users = JSON.parse(localStorage.getItem('delivery_users')) || [];
+    const targetUser = users.find(u =>
+      u && ((u.label && u.label.toLowerCase() === origLabel.toLowerCase()) ||
+            (u.username && u.username.toLowerCase() === origLabel.toLowerCase()))
+    );
+    if (targetUser && targetUser.id !== tickets[index].furgoId) {
+      const helperUser = users.find(u => u && u.id === tickets[index].furgoId);
+      const helperLabel = helperUser ? helperUser.label : tickets[index].furgoId;
+      tickets[index].notes = `${notesStr} (Auxilio realizado por ${helperLabel})`.trim();
+      tickets[index].furgoId = targetUser.id;
+      tickets[index].furgoLabel = targetUser.label;
+      tickets[index].routeName = `Ruta ${targetUser.label} (${tickets[index].date})`;
+    }
+  }
+
+  tickets[index]._syncStatus = 'pending';
+  tickets[index]._pendingType = 'status';
+  tickets[index]._pendingAt = Date.now();
+  if (explicitReopen) {
+    tickets[index]._explicitReopen = true;
+  } else {
+    delete tickets[index]._explicitReopen;
+  }
+
+  registerRecentStatusLock(strId, {
+    status: tickets[index].status,
+    failureReason: tickets[index].failureReason || '',
+    completedLat: tickets[index].completedLat ?? null,
+    completedLng: tickets[index].completedLng ?? null,
+    completedAt: tickets[index].completedAt || null,
+    notes: tickets[index].notes || '',
+    furgoId: tickets[index].furgoId,
+    furgoLabel: tickets[index].furgoLabel,
+    routeName: tickets[index].routeName
+  });
+
+  // 1. Guardar inmediatamente en localStorage + memoria RAM y notificar a la UI local
+  safeSaveTickets(tickets);
+  notifySync();
+
+  if ((status === 'success' || status === 'failed') && activeDriverIdBeforeStatus) {
+    updateDriverNavigationTarget(activeDriverIdBeforeStatus, null);
+  }
+
+  // 2. Emitir Broadcast inmediato a todos los demás dispositivos conectados (<50ms)
+  await broadcastRealtimeEvent('ticket_status_changed', {
+    ticketId: strId,
+    status: tickets[index].status,
+    failureReason: tickets[index].failureReason || '',
+    completedLat: tickets[index].completedLat ?? null,
+    completedLng: tickets[index].completedLng ?? null,
+    completedAt: tickets[index].completedAt || null,
+    notes: tickets[index].notes || '',
+    furgoId: tickets[index].furgoId,
+    furgoLabel: tickets[index].furgoLabel,
+    routeName: tickets[index].routeName
+  });
+
+  // 3. Persistir en Supabase mediante UPDATE parcial atómico (solo columnas de estado/entrega)
+  // y verificar con .select('id, status') que la fila se actualizó realmente en la nube.
+  if (!supabase) {
+    return { success: true, ticket: tickets[index] };
+  }
+
+  isSaving++;
+  try {
+    if (status === 'transit') {
+      // Condición atómica en PostgreSQL: nunca pisar una parada que en Supabase ya sea 'success' o 'failed'
+      const { data: transitRows, error: transitErr } = await supabase
+        .from('delivery_tickets')
+        .update({ status: 'transit' })
+        .eq('id', strId)
+        .not('status', 'in', '("success","failed")')
+        .select('id, status');
+
+      if (transitErr) {
+        console.error('Error actualizando estado transit en Supabase:', transitErr);
+        return { success: false, error: transitErr, ticket: tickets[index] };
+      }
+
+      // Si devolvió 0 filas, comprobar si en Supabase ya estaba completada para sincronizar local
+      if (!transitRows || transitRows.length === 0) {
+        const { data: cloudCheck } = await supabase
+          .from('delivery_tickets')
+          .select('id, status, notes, failure_reason, completed_lat, completed_lng')
+          .eq('id', strId)
+          .maybeSingle();
+        if (cloudCheck && (cloudCheck.status === 'success' || cloudCheck.status === 'failed')) {
+          const synced = getTickets().map(t => {
+            if (t && String(t.id) === strId) {
+              const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
+              return {
+                ...rest,
+                status: cloudCheck.status,
+                failureReason: cloudCheck.failure_reason || '',
+                notes: cloudCheck.notes || rest.notes,
+                completedLat: cloudCheck.completed_lat ?? rest.completedLat,
+                completedLng: cloudCheck.completed_lng ?? rest.completedLng
+              };
+            }
+            return t;
+          });
+          safeSaveTickets(synced);
+          notifySync();
+          return { success: true, skipped: true, ticket: synced.find(t => t && String(t.id) === strId) };
+        }
+      }
+
+      const cleaned = getTickets().map(t => {
+        if (t && String(t.id) === strId && t._syncStatus === 'pending') {
+          const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
+          return rest;
+        }
+        return t;
+      });
+      safeSaveTickets(cleaned);
+      return { success: true, ticket: tickets[index] };
+    }
+
+    const updatePayload = {
+      status: tickets[index].status,
+      failure_reason: tickets[index].failureReason || '',
+      notes: tickets[index].notes || '',
+      completed_lat: tickets[index].completedLat ?? null,
+      completed_lng: tickets[index].completedLng ?? null,
+      furgo_id: tickets[index].furgoId,
+      furgo_label: tickets[index].furgoLabel,
+      route_name: tickets[index].routeName
+    };
+
+    const { data: updatedRows, error } = await supabase
+      .from('delivery_tickets')
+      .update(updatePayload)
+      .eq('id', strId)
+      .select('id, status');
+
+    if (error || !Array.isArray(updatedRows) || updatedRows.length === 0) {
+      const effectiveError = error || new Error('Supabase no confirmó el cambio de estado de la parada (0 filas afectadas)');
+      console.error('Error persistiendo updateTicketStatus en Supabase:', effectiveError);
+      return { success: false, error: effectiveError, ticket: tickets[index] };
+    }
+
+    const cleanedAll = getTickets().map(t => {
+      if (t && String(t.id) === strId && t._syncStatus === 'pending') {
+        const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
+        return rest;
+      }
+      return t;
+    });
+    safeSaveTickets(cleanedAll);
+    return { success: true, ticket: tickets[index] };
+  } catch (err) {
+    console.error('Excepción en updateTicketStatus:', err);
+    return { success: false, error: err, ticket: tickets[index] };
+  } finally {
+    releaseSavingLock();
+  }
 }
 
 // Eliminar un lote de tickets de forma atómica (evita condiciones de carrera al vaciar rutas)

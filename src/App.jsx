@@ -443,6 +443,10 @@ import {
   calculateTaskPrice, 
   resetMonthlyTickets,
   updateTicketStatus,
+  updateTicketsRouteOrder,
+  updateTicketsRouteName,
+  updateTicketCompletedGps,
+  clearInMemoryHistoricalTickets,
   getTVRange,
   PREDEFINED_TV_INCHES,
   getShifts,
@@ -4369,7 +4373,7 @@ function App() {
       setActiveTab((foundUser.role === 'admin' || foundUser.role === 'superadmin') ? 'dashboard' : (foundUser.role === 'coordinador' ? 'map' : 'new_ticket'));
       setUsernameInput('');
       setPasswordInput('');
-      await reinitSupabase(); // Forzar sincronización inmediata de sus datos tras iniciar sesión
+      await reinitSupabase(true); // Forzar sincronización inmediata de sus datos tras iniciar sesión
       loadData();
       // el canal Realtime aún no está listo. Se hacen reintentos escalonados.
       triggerAlert(`¡Bienvenido, ${foundUser.label}!`);
@@ -4722,7 +4726,8 @@ function App() {
       }
     });
 
-    // 5. Limpiar estado React
+    // 5. Limpiar caché histórica en RAM y estado React
+    clearInMemoryHistoricalTickets();
     setCurrentUser(null);
     setAppName('My Delivery Team');
     setAppNameInput('My Delivery Team');
@@ -5268,25 +5273,21 @@ function App() {
       orderMap[t.id] = i + 1;
     });
 
-    const allCurrentTickets = getTickets();
-    const updatedAllTickets = allCurrentTickets.map(t => {
-      if (t && t.date === ticketA.date && t.furgoId === ticketA.furgoId) {
-        const newOrder = orderMap[t.id] || t.routeOrder || 1;
-        return { ...t, routeOrder: Number(newOrder), _syncStatus: 'pending', _pendingAt: Date.now() };
-      }
-      return t;
-    });
+    const orderUpdates = newDayList.map((t, i) => ({
+      id: t.id,
+      routeOrder: i + 1
+    }));
 
     setTickets(prev => prev.map(t => {
       if (t && t.date === ticketA.date && t.furgoId === ticketA.furgoId) {
         const newOrder = orderMap[t.id] || t.routeOrder || 1;
-        return { ...t, routeOrder: Number(newOrder), _syncStatus: 'pending', _pendingAt: Date.now() };
+        return { ...t, routeOrder: Number(newOrder) };
       }
       return t;
     }));
 
     try {
-      saveTickets(updatedAllTickets);
+      updateTicketsRouteOrder(orderUpdates);
       saveRouteManualStatus(ticketA.furgoId, ticketA.date, true);
     } catch (e) {
       console.error("Error saving manual route order:", e);
@@ -5297,8 +5298,8 @@ function App() {
   const changeTicketRouteOrder = async (ticketToMove, targetPos) => {
     if (targetPos < 1) return;
 
-    // Obtener las paradas del mismo chofer y día
-    const dayTickets = tickets
+    // Obtener las paradas del mismo chofer y día (desde getTickets para tener el estado más fresco)
+    const dayTickets = getTickets()
       .filter(t => t && t.date === ticketToMove.date && t.furgoId === ticketToMove.furgoId)
       .sort((a, b) => {
         const aOrd = a.routeOrder !== undefined && a.routeOrder !== null && a.routeOrder !== '' ? Number(a.routeOrder) : Infinity;
@@ -5306,7 +5307,7 @@ function App() {
         return aOrd - bOrd;
       });
 
-    const currentIndex = dayTickets.findIndex(t => t.id === ticketToMove.id);
+    const currentIndex = dayTickets.findIndex(t => String(t.id) === String(ticketToMove.id));
     if (currentIndex === -1) return;
 
     // Quitar de la posición actual
@@ -5320,26 +5321,21 @@ function App() {
     // Insertar en la nueva posición
     dayTickets.splice(targetIdx, 0, movedTicket);
 
-    // Actualizar el orden secuencial sobre el catálogo completo en localStorage (getTickets)
-    const allCurrentTickets = getTickets();
-    const updatedAllTickets = allCurrentTickets.map(t => {
-      if (t && t.date === ticketToMove.date && t.furgoId === ticketToMove.furgoId) {
-        const idx = dayTickets.findIndex(x => x.id === t.id);
-        return { ...t, routeOrder: idx + 1, _syncStatus: 'pending', _pendingAt: Date.now() };
-      }
-      return t;
-    });
+    const orderUpdates = dayTickets.map((x, i) => ({
+      id: x.id,
+      routeOrder: i + 1
+    }));
 
     setTickets(prev => prev.map(t => {
       if (t && t.date === ticketToMove.date && t.furgoId === ticketToMove.furgoId) {
-        const idx = dayTickets.findIndex(x => x.id === t.id);
-        return { ...t, routeOrder: idx + 1, _syncStatus: 'pending', _pendingAt: Date.now() };
+        const idx = dayTickets.findIndex(x => String(x.id) === String(t.id));
+        return idx !== -1 ? { ...t, routeOrder: idx + 1 } : t;
       }
       return t;
     }));
 
     try {
-      saveTickets(updatedAllTickets);
+      await updateTicketsRouteOrder(orderUpdates);
       saveRouteManualStatus(ticketToMove.furgoId, ticketToMove.date, true);
       triggerAlert(`📍 Parada reordenada con éxito a la posición ${targetPos}`);
     } catch (err) {
@@ -6237,22 +6233,13 @@ function App() {
 
       const route = [...completedTickets, ...optimizedMorning, ...optimizedAny, ...optimizedAfternoon];
 
-      const optimizedWithOrder = route.map((ticket, index) => ({
-        ...ticket,
-        routeOrder: index + 1,
-        _syncStatus: 'pending',
-        _pendingAt: Date.now()
+      const orderUpdates = route.map((ticket, index) => ({
+        id: ticket.id,
+        routeOrder: index + 1
       }));
-      const allCurrentTickets = getTickets();
-      const updatedAllTickets = allCurrentTickets.map(t => {
-        const match = optimizedWithOrder.find(x => x.id === t.id);
-        return match ? match : t;
-      });
-      setTickets(prev => prev.map(t => {
-        const match = optimizedWithOrder.find(x => x.id === t.id);
-        return match ? match : t;
-      }));
-      await saveTickets(updatedAllTickets);
+      const orderById = new Map(orderUpdates.map(o => [String(o.id), o.routeOrder]));
+      setTickets(prev => prev.map(t => (t && orderById.has(String(t.id))) ? { ...t, routeOrder: orderById.get(String(t.id)) } : t));
+      await updateTicketsRouteOrder(orderUpdates);
 
       saveRouteManualStatus(targetFurgo, targetDate, false);
 
@@ -6531,17 +6518,11 @@ function App() {
 
       const finalSequence = [...completedTickets, ...optimizedNormal, ...optimizedSkipped];
 
-      const orderedSequence = finalSequence.map((ticket, index) => ({
-        ...ticket,
-        routeOrder: index + 1,
-        // Fix: marcar como 'pending' para que saveTickets() solo suba estos tickets.
-        _syncStatus: 'pending'
+      const orderUpdates = finalSequence.map((ticket, index) => ({
+        id: ticket.id,
+        routeOrder: index + 1
       }));
-      const updatedAll = allTickets.map(t => {
-        const match = orderedSequence.find(x => x.id === t.id);
-        return match ? match : t;
-      });
-      await saveTickets(updatedAll);
+      await updateTicketsRouteOrder(orderUpdates);
 
       loadData();
     } catch (err) {
@@ -6652,14 +6633,14 @@ function App() {
           return ord > max ? ord : max;
         }, 0);
         let counter = maxExisting + 1;
-        const patchedTickets = updatedAllTickets.map(t => {
+        const orderUpdates = [];
+        updatedAllTickets.forEach(t => {
           if (t && t.furgoId === targetFurgo && t.date === targetDate &&
               (t.routeOrder === null || t.routeOrder === undefined || t.routeOrder === '')) {
-            return { ...t, routeOrder: counter++, _syncStatus: 'pending' };
+            orderUpdates.push({ id: t.id, routeOrder: counter++ });
           }
-          return t;
         });
-        saveTickets(patchedTickets);
+        await updateTicketsRouteOrder(orderUpdates);
       }
     } else {
       try {
@@ -7416,7 +7397,7 @@ function App() {
   };
 
   const getShiftSummary = (furgoId, date) => {
-    const dayTickets = tickets.filter(t => t.furgoId === furgoId && t.date === date && t.status !== 'failed');
+    const dayTickets = tickets.filter(t => t.furgoId === furgoId && t.date === date && t.status === 'success');
     
     let totalTvs = 0;
     let tvs49 = 0;
@@ -7536,7 +7517,7 @@ function App() {
       return false;
     }
 
-    const pendingTickets = dayTickets.filter(t => t.status === 'pending' || !t.status);
+    const pendingTickets = dayTickets.filter(t => !t.status || t.status === 'pending' || t.status === 'transit');
     
     // Validar datos de flota si está activo y es chofer
     if (adminAllowsFleetInput && currentUser && currentUser.role === 'repartidor') {
@@ -7725,7 +7706,7 @@ function App() {
     }
 
     const dayTickets = tickets.filter(t => t.furgoId === furgoId && t.date === date);
-    const pendingCount = dayTickets.filter(t => t.status === 'pending' || !t.status).length;
+    const pendingCount = dayTickets.filter(t => !t.status || t.status === 'pending' || t.status === 'transit').length;
     const totalCount = dayTickets.length;
 
     let promptMsg = `¿Deseas CERRAR el turno de "${driverName}" del día ${date}?\n(${totalCount} reparto(s) registrados`;
@@ -8572,43 +8553,60 @@ function App() {
 
   const executeTicketStatusUpdate = (id, status, failureReason, observations, failedChargeType = 'none') => {
     // Si la acción la realiza un coordinador, registramos automáticamente la autoría de apoyo en observaciones
+    // usando paréntesis (no corchetes) para no romper el parser [Observacion: ...]
     let finalObservations = observations || '';
     if (currentUser && currentUser.role === 'coordinador' && (status === 'success' || status === 'failed')) {
-      const coordTag = `[Apoyo: ${currentUser.label || currentUser.username}]`;
-      if (!finalObservations.includes(coordTag)) {
+      const coordTag = `(Apoyo: ${currentUser.label || currentUser.username})`;
+      if (!finalObservations.includes(coordTag) && !finalObservations.includes(`Apoyo: ${currentUser.label || currentUser.username}`)) {
         finalObservations = finalObservations ? `${coordTag} ${finalObservations}` : coordTag;
       }
     }
 
-    // Update local ticket notes before database sync
-    const localTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-    const index = localTickets.findIndex(t => t.id === id);
+    // Actualizar notas del ticket sobre la colección unificada (localStorage + memoria histórica RAM)
+    const strId = String(id);
+    const allBeforeUpdate = getTickets();
+    const index = allBeforeUpdate.findIndex(t => t && String(t.id) === strId);
     if (index !== -1) {
-      const parsed = parseTicketNotes(localTickets[index].notes);
-      localTickets[index].notes = encodeTicketNotes(
-        parsed.timeSlot, 
-        parsed.estimatedDuration, 
-        parsed.cleanNotes, 
-        finalObservations, 
-        failedChargeType,
-        localTickets[index].originalRouteLabel || parsed.originalRouteLabel,
-        parsed.completedAt,
-        localTickets[index].source || parsed.source,
-        localTickets[index].serviceType || parsed.serviceType
-      );
-      safeSaveTickets(localTickets);
+      const parsed = parseTicketNotes(allBeforeUpdate[index].notes);
+      allBeforeUpdate[index] = {
+        ...allBeforeUpdate[index],
+        notes: encodeTicketNotes(
+          parsed.timeSlot,
+          parsed.estimatedDuration,
+          parsed.cleanNotes,
+          finalObservations,
+          failedChargeType,
+          allBeforeUpdate[index].originalRouteLabel || parsed.originalRouteLabel,
+          parsed.completedAt,
+          allBeforeUpdate[index].source || parsed.source,
+          allBeforeUpdate[index].serviceType || parsed.serviceType
+        )
+      };
+      safeSaveTickets(allBeforeUpdate);
+    }
+
+    // Si se marca como entregado o fallido mientras estaba seleccionado en el panel flotante del Mapa,
+    // limpiar la selección para que el panel salte de inmediato a la siguiente parada pendiente.
+    if (status === 'success' || status === 'failed') {
+      setSelectedMapTicket(prev => (prev && String(prev.id) === strId ? null : prev));
     }
 
     const performUpdate = async () => {
       const currentTickets = getTickets();
-      const ticketObj = currentTickets.find(t => String(t.id) === String(id));
+      const ticketObj = currentTickets.find(t => t && String(t.id) === strId);
       const furgoId = ticketObj ? ticketObj.furgoId : null;
       const date = ticketObj ? ticketObj.date : null;
 
-      // 1. Guardar y emitir el cambio de estado INMEDIATAMENTE sin esperar al GPS (0ms de bloqueo).
-      // Si el chofer bloquea la pantalla o cambia a WhatsApp/Google Maps tras pulsar, el estado ya está a salvo.
-      await updateTicketStatus(id, status, failureReason, null, null);
-      
+      // 1. Guardar y emitir el cambio de estado de forma atómica e inmediata en Supabase
+      const statusRes = await updateTicketStatus(
+        id,
+        status,
+        failureReason,
+        null,
+        null,
+        { explicitReopen: status === 'pending' }
+      );
+
       if (status === 'success' || status === 'failed') {
         const isRouteManual = (furgoId && date) ? getRouteManualStatus(furgoId, date) : false;
         if (furgoId && date && !isRouteManual) {
@@ -8619,25 +8617,24 @@ function App() {
       } else {
         loadData();
       }
-      
-      triggerAlert(`Reparto marcado como: ${status === 'success' ? 'Entregado' : status === 'failed' ? 'Fallido' : 'Pendiente'}`);
 
-      // 2. En segundo plano (no bloqueante), adjuntar coordenadas GPS si el móvil las entrega rápido
+      if (statusRes && statusRes.success === false) {
+        triggerAlert(
+          '⚠️ Cambio guardado en este dispositivo, pero hubo un problema al confirmar en el servidor. Se reintentará automáticamente.',
+          'warning'
+        );
+      } else {
+        triggerAlert(`Reparto marcado como: ${status === 'success' ? 'Entregado' : status === 'failed' ? 'Fallido' : status === 'transit' ? 'En Camino' : 'Pendiente'}`);
+      }
+
+      // 2. En segundo plano (no bloqueante), adjuntar coordenadas GPS tocando SOLO completed_lat/lng
       if ('geolocation' in navigator && (status === 'success' || status === 'failed')) {
         navigator.geolocation.getCurrentPosition(
           async (position) => {
             try {
               const { latitude, longitude } = position.coords;
               if (latitude != null && longitude != null) {
-                const latestTickets = getTickets();
-                const tIdx = latestTickets.findIndex(t => String(t.id) === String(id));
-                if (tIdx !== -1) {
-                  latestTickets[tIdx].completedLat = latitude;
-                  latestTickets[tIdx].completedLng = longitude;
-                  latestTickets[tIdx]._syncStatus = 'pending';
-                  latestTickets[tIdx]._pendingAt = Date.now();
-                  await saveTickets(latestTickets);
-                }
+                await updateTicketCompletedGps(id, latitude, longitude);
               }
             } catch (gpsErr) {
               console.warn("Aviso adjuntando coordenadas GPS posteriores:", gpsErr);
@@ -8850,9 +8847,12 @@ function App() {
 
   const handleNavigate = (address, latitude = null, longitude = null, ticketId = null) => {
     if (ticketId) {
-      const ticket = tickets.find(t => t.id === ticketId);
+      const freshAll = getTickets();
+      const ticket = freshAll.find(t => t && String(t.id) === String(ticketId)) || tickets.find(t => t && String(t.id) === String(ticketId));
       if (ticket) {
-        if (!ticket.status || ticket.status === 'pending') {
+        // Solo el chofer (o coordinador en calle) marca 'En Camino' y jamás si ya está entregada o fallida
+        const canSetTransit = currentUser && (currentUser.role === 'repartidor' || currentUser.role === 'coordinador');
+        if (canSetTransit && (!ticket.status || ticket.status === 'pending')) {
           updateTicketStatus(ticketId, 'transit', '');
           loadData();
           triggerAlert('Iniciando viaje de reparto. ¡Buen viaje!', 'success');
@@ -9662,21 +9662,13 @@ function App() {
                   const cleanNewName = newName.trim();
                   const { date, furgoId } = activeRouteContext;
 
-                  // Actualiza también el nombre en todos los tickets y en el turno de
-                  // ese mismo día/furgoneta, para que quede coherente en toda la app
-                  // (no solo en la lista de "Ruta Activa").
-                  const allCurrentTickets = getTickets();
-                  const updatedAllTickets = allCurrentTickets.map(t =>
-                    (t && t.date === date && t.furgoId === furgoId)
-                      ? { ...t, routeName: cleanNewName, _syncStatus: 'pending', _pendingAt: Date.now() }
-                      : t
-                  );
+                  // Actualiza únicamente la columna route_name de las paradas sin tocar su status
                   setTickets(prev => prev.map(t =>
                     (t && t.date === date && t.furgoId === furgoId)
-                      ? { ...t, routeName: cleanNewName, _syncStatus: 'pending', _pendingAt: Date.now() }
+                      ? { ...t, routeName: cleanNewName }
                       : t
                   ));
-                  saveTickets(updatedAllTickets);
+                  updateTicketsRouteName(furgoId, date, cleanNewName);
 
                   const targetShift = shifts.find(s => s.date === date && s.furgoId === furgoId);
                   const updatedShifts = shifts.map(s =>
@@ -14635,8 +14627,10 @@ function App() {
       document.addEventListener('touchend', handleDragEnd);
     };
 
-    // 1. Obtener el ticket a mostrar (el seleccionado o el siguiente pendiente)
-    let ticketToShow = selectedMapTicket;
+    // 1. Obtener siempre el ticket VIVO desde `tickets` (nunca una copia estática vieja)
+    let ticketToShow = selectedMapTicket
+      ? ((tickets || []).find(t => t && String(t.id) === String(selectedMapTicket.id)) || null)
+      : null;
     if (ticketToShow && activeTab === 'map' && (!matchesMapFurgoFilter(ticketToShow) || !matchesMapSourceFilter(ticketToShow) || !matchesMapTimeSlotFilter(ticketToShow) || !matchesMapCompletionFilter(ticketToShow))) {
       ticketToShow = null;
     }
