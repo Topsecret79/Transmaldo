@@ -2238,6 +2238,10 @@ function App() {
   };
   const [mapRenderKey, setMapRenderKey] = useState(0); // Trigger para re-montar mapa tras pérdida de contexto WebGL o bloqueo de pantalla
   const [mapStyleMode, setMapStyleMode] = useState(() => localStorage.getItem('delivery_map_style') || 'streets');
+  const [showMapTraffic, setShowMapTraffic] = useState(() => localStorage.getItem('delivery_map_traffic') === 'true');
+  const showMapTrafficRef = useRef(showMapTraffic);
+  showMapTrafficRef.current = showMapTraffic;
+  const [isMap3D, setIsMap3D] = useState(() => localStorage.getItem('delivery_map_3d') === 'true');
   const [mapRouteLineColor, setMapRouteLineColor] = useState(() => localStorage.getItem('delivery_map_route_color') || '#1d4ed8');
   const [routeLineColorsMap, setRouteLineColorsMap] = useState(() => getRouteLineColors());
   const DEFAULT_ROUTE_PALETTE = ['#1d4ed8', '#059669', '#d97706', '#dc2626', '#0284c7', '#7c3aed', '#db2777', '#0d9488'];
@@ -2274,10 +2278,91 @@ function App() {
     }
   };
   const MAP_STYLE_URLS = {
+    // Estilos clásicos actuales (intactos por defecto)
     streets: 'mapbox://styles/mapbox/streets-v12',
     nav_day: 'mapbox://styles/mapbox/navigation-day-v1',
     nav_night: 'mapbox://styles/mapbox/navigation-night-v1',
-    satellite: 'mapbox://styles/mapbox/satellite-streets-v12'
+    satellite: 'mapbox://styles/mapbox/satellite-streets-v12',
+    // Nuevos estilos Mapbox Standard 3D (opt-in, sin afectar los clásicos)
+    standard_day: 'mapbox://styles/mapbox/standard',
+    standard_dusk: 'mapbox://styles/mapbox/standard',
+    standard_night: 'mapbox://styles/mapbox/standard',
+    standard_satellite: 'mapbox://styles/mapbox/standard-satellite'
+  };
+  const STANDARD_LIGHT_PRESETS = {
+    standard_day: 'day',
+    standard_dusk: 'dusk',
+    standard_night: 'night'
+  };
+  const applyMapTrafficLayer = (mapObj, enabled, styleModeKey) => {
+    if (!mapObj) return;
+    try {
+      if (!mapObj.isStyleLoaded()) return;
+      const trafficSourceId = 'mapbox-live-traffic';
+      const trafficLayerId = 'mapbox-live-traffic-layer';
+      if (enabled) {
+        if (!mapObj.getSource(trafficSourceId)) {
+          mapObj.addSource(trafficSourceId, {
+            type: 'vector',
+            url: 'mapbox://mapbox.mapbox-traffic-v1'
+          });
+        }
+        if (!mapObj.getLayer(trafficLayerId)) {
+          const isStd = String(styleModeKey || '').startsWith('standard');
+          const layerDef = {
+            id: trafficLayerId,
+            type: 'line',
+            source: trafficSourceId,
+            'source-layer': 'traffic',
+            ...(isStd ? { slot: 'middle' } : {}),
+            layout: { 'line-join': 'round', 'line-cap': 'round' },
+            paint: {
+              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 1.5, 15, 3.5],
+              'line-opacity': 0.85,
+              'line-color': [
+                'match',
+                ['get', 'congestion'],
+                'low', '#22c55e',
+                'moderate', '#f59e0b',
+                'heavy', '#ef4444',
+                'severe', '#991b1b',
+                '#38bdf8'
+              ]
+            }
+          };
+          try {
+            mapObj.addLayer(layerDef);
+          } catch (slotErr) {
+            delete layerDef.slot;
+            mapObj.addLayer(layerDef);
+          }
+        } else {
+          mapObj.setLayoutProperty(trafficLayerId, 'visibility', 'visible');
+        }
+      } else if (mapObj.getLayer(trafficLayerId)) {
+        mapObj.setLayoutProperty(trafficLayerId, 'visibility', 'none');
+      }
+    } catch (e) {
+      console.warn('No se pudo actualizar capa de tráfico:', e);
+    }
+  };
+  const handleToggleMapTraffic = () => {
+    const next = !showMapTraffic;
+    safeStorageSet('delivery_map_traffic', next ? 'true' : 'false');
+    setShowMapTraffic(next);
+    if (mapInstanceRef.current) {
+      applyMapTrafficLayer(mapInstanceRef.current, next, mapStyleMode);
+    }
+  };
+  const handleToggleMap3D = () => {
+    const next = !isMap3D;
+    safeStorageSet('delivery_map_3d', next ? 'true' : 'false');
+    setIsMap3D(next);
+    if (mapInstanceRef.current) {
+      try {
+        mapInstanceRef.current.easeTo({ pitch: next ? 52 : 0, duration: 450 });
+      } catch (e) {}
+    }
   };
   const handleMapStyleChange = (newMode) => {
     const cleanMode = MAP_STYLE_URLS[newMode] ? newMode : 'streets';
@@ -3444,8 +3529,28 @@ function App() {
       }
       if (!map) {
         const activeStyleUrl = MAP_STYLE_URLS[mapStyleMode] || 'mapbox://styles/mapbox/streets-v12';
-        map = new mapboxgl.Map({ container: mapElementId, style: activeStyleUrl, center: [2.16992, 41.3879], zoom: 12, attributionControl: true });
-        map.addControl(new mapboxgl.NavigationControl({ showCompass: true, visualizePitch: false }), 'top-right');
+        const lightPreset = STANDARD_LIGHT_PRESETS[mapStyleMode];
+        const mapOptions = {
+          container: mapElementId,
+          style: activeStyleUrl,
+          center: [2.16992, 41.3879],
+          zoom: 12,
+          pitch: isMap3D ? 52 : 0,
+          attributionControl: true
+        };
+        if (lightPreset) {
+          mapOptions.config = { basemap: { lightPreset } };
+        }
+        map = new mapboxgl.Map(mapOptions);
+        map.on('style.load', () => {
+          if (lightPreset) {
+            try { map.setConfigProperty('basemap', 'lightPreset', lightPreset); } catch (e) {}
+          }
+          if (showMapTrafficRef.current) {
+            applyMapTrafficLayer(map, true, mapStyleMode);
+          }
+        });
+        map.addControl(new mapboxgl.NavigationControl({ showCompass: true, visualizePitch: isMap3D }), 'top-right');
         map.addControl(new mapboxgl.ScaleControl({ maxWidth: 100, unit: 'metric' }), 'bottom-left');
         map.on('rotate', () => { setMapRotationState(Math.round(map.getBearing())); });
         map.on('click', (e) => { if (!e.originalEvent.target.closest('.mapboxgl-marker')) setSelectedMapTicket(null); });
@@ -3628,7 +3733,16 @@ function App() {
                 if (!map || !map.isStyleLoaded()) return;
                 if (!map.getSource(srcId)) {
                   map.addSource(srcId, { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: geoCoords } } });
-                  map.addLayer({ id: srcId + '-line', type: 'line', source: srcId, layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': driverColor, 'line-width': 4.5, 'line-opacity': 0.92 } });
+                  const isStdStyle = String(mapStyleMode || '').startsWith('standard');
+                  const routeLayerDef = {
+                    id: srcId + '-line',
+                    type: 'line',
+                    source: srcId,
+                    ...(isStdStyle ? { slot: 'middle' } : {}),
+                    layout: { 'line-join': 'round', 'line-cap': 'round' },
+                    paint: { 'line-color': driverColor, 'line-width': 4.5, 'line-opacity': 0.92 }
+                  };
+                  try { map.addLayer(routeLayerDef); } catch (slotErr) { delete routeLayerDef.slot; map.addLayer(routeLayerDef); }
                   mapRouteSourceIds.current.push(srcId);
                 } else {
                   map.getSource(srcId).setData({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: geoCoords } });
@@ -3642,7 +3756,16 @@ function App() {
                 const fbId = srcId + '-fb';
                 if (!map || !map.isStyleLoaded() || map.getSource(fbId)) return;
                 map.addSource(fbId, { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: geoCoords } } });
-                map.addLayer({ id: fbId + '-line', type: 'line', source: fbId, layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': driverColor, 'line-width': 3.5, 'line-opacity': 0.85, 'line-dasharray': [2, 2] } });
+                const isStdStyle = String(mapStyleMode || '').startsWith('standard');
+                const fbLayerDef = {
+                  id: fbId + '-line',
+                  type: 'line',
+                  source: fbId,
+                  ...(isStdStyle ? { slot: 'middle' } : {}),
+                  layout: { 'line-join': 'round', 'line-cap': 'round' },
+                  paint: { 'line-color': driverColor, 'line-width': 3.5, 'line-opacity': 0.85, 'line-dasharray': [2, 2] }
+                };
+                try { map.addLayer(fbLayerDef); } catch (slotErr) { delete fbLayerDef.slot; map.addLayer(fbLayerDef); }
                 mapRouteSourceIds.current.push(fbId);
               });
           }
@@ -14751,7 +14874,53 @@ function App() {
           <option value="nav_day" style={{ color: '#000', background: '#fff' }}>🚚 Nav. Día</option>
           <option value="nav_night" style={{ color: '#000', background: '#fff' }}>🌙 Nav. Noche</option>
           <option value="satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Satélite</option>
+          <optgroup label="✨ Mapas Nuevos (3D)" style={{ color: '#000', background: '#fff' }}>
+            <option value="standard_day" style={{ color: '#000', background: '#fff' }}>✨ Standard 3D (Día)</option>
+            <option value="standard_dusk" style={{ color: '#000', background: '#fff' }}>🌇 Standard 3D (Atardecer)</option>
+            <option value="standard_night" style={{ color: '#000', background: '#fff' }}>🌃 Standard 3D (Noche)</option>
+            <option value="standard_satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Satélite 3D HD</option>
+          </optgroup>
         </select>
+        <button
+          type="button"
+          onClick={handleToggleMapTraffic}
+          title={showMapTraffic ? 'Ocultar tráfico en tiempo real' : 'Mostrar tráfico en tiempo real'}
+          style={{
+            background: showMapTraffic ? 'rgba(245, 158, 11, 0.92)' : 'rgba(15, 23, 42, 0.88)',
+            border: showMapTraffic ? '1px solid #fbbf24' : '1px solid rgba(148, 163, 184, 0.45)',
+            backdropFilter: 'blur(12px)',
+            color: showMapTraffic ? '#111827' : '#f8fafc',
+            padding: '4px 8px',
+            height: '30px',
+            fontSize: '0.72rem',
+            fontWeight: '700',
+            borderRadius: '8px',
+            cursor: 'pointer',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.35)'
+          }}
+        >
+          🚦
+        </button>
+        <button
+          type="button"
+          onClick={handleToggleMap3D}
+          title={isMap3D ? 'Volver a vista plana 2D' : 'Activar vista inclinada 3D'}
+          style={{
+            background: isMap3D ? 'rgba(59, 130, 246, 0.92)' : 'rgba(15, 23, 42, 0.88)',
+            border: isMap3D ? '1px solid #60a5fa' : '1px solid rgba(148, 163, 184, 0.45)',
+            backdropFilter: 'blur(12px)',
+            color: '#f8fafc',
+            padding: '4px 8px',
+            height: '30px',
+            fontSize: '0.72rem',
+            fontWeight: '800',
+            borderRadius: '8px',
+            cursor: 'pointer',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.35)'
+          }}
+        >
+          {isMap3D ? '3D' : '2D'}
+        </button>
       </div>
     );
   };
@@ -22966,7 +23135,51 @@ function App() {
               <option value="nav_day" style={{ color: '#000', background: '#fff' }}>🚚 Mapa: Navegación Día</option>
               <option value="nav_night" style={{ color: '#000', background: '#fff' }}>🌙 Mapa: Navegación Noche</option>
               <option value="satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Mapa: Satélite + Calles</option>
+              <optgroup label="✨ Mapas Nuevos (Standard 3D)" style={{ color: '#000', background: '#fff' }}>
+                <option value="standard_day" style={{ color: '#000', background: '#fff' }}>✨ Mapa: Standard 3D Día</option>
+                <option value="standard_dusk" style={{ color: '#000', background: '#fff' }}>🌇 Mapa: Standard 3D Atardecer</option>
+                <option value="standard_night" style={{ color: '#000', background: '#fff' }}>🌃 Mapa: Standard 3D Noche</option>
+                <option value="standard_satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Mapa: Satélite 3D HD</option>
+              </optgroup>
             </select>
+
+            <button
+              type="button"
+              onClick={handleToggleMapTraffic}
+              title={showMapTraffic ? 'Ocultar capa de tráfico en tiempo real' : 'Activar capa de tráfico en tiempo real'}
+              style={{
+                fontSize: '0.73rem',
+                padding: '3px 8px',
+                height: '28px',
+                borderRadius: '8px',
+                fontWeight: '700',
+                cursor: 'pointer',
+                background: showMapTraffic ? 'rgba(245, 158, 11, 0.92)' : 'rgba(15, 23, 42, 0.75)',
+                border: showMapTraffic ? '1px solid #fbbf24' : '1px solid rgba(56, 189, 248, 0.4)',
+                color: showMapTraffic ? '#111827' : '#e0f2fe'
+              }}
+            >
+              🚦 Tráfico
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleMap3D}
+              title={isMap3D ? 'Cambiar a vista plana 2D' : 'Cambiar a vista inclinada 3D'}
+              style={{
+                fontSize: '0.73rem',
+                padding: '3px 8px',
+                height: '28px',
+                borderRadius: '8px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                background: isMap3D ? 'rgba(59, 130, 246, 0.92)' : 'rgba(15, 23, 42, 0.75)',
+                border: isMap3D ? '1px solid #60a5fa' : '1px solid rgba(56, 189, 248, 0.4)',
+                color: '#e0f2fe'
+              }}
+            >
+              {isMap3D ? '🏙️ 3D' : '🗺️ 2D'}
+            </button>
 
             {(() => {
               const singleFid = mapSelectedFurgos.length === 1
