@@ -142,26 +142,47 @@ Deno.serve(async (req) => {
   let verifiedUserId: string | null = null;
 
   if (authUser) {
-    verifiedUserId = authUser.id;
-    verifiedRole = 'admin';
+    let profile: { id: string; role: string; active: boolean } | null = null;
     try {
       const { data: profileRows } = await supabaseAdmin
         .from('delivery_users')
         .select('id, role, active')
         .eq('auth_uid', authUser.id)
         .limit(1);
-      const profile = profileRows && profileRows[0];
-      if (profile) {
-        if (profile.active === false) {
-          return new Response(
-            JSON.stringify({ success: false, error: 'No autorizado. Cuenta desactivada.' }),
-            { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-          );
-        }
-        verifiedUserId = String(profile.id);
-        verifiedRole = String(profile.role || 'admin');
+      profile = (profileRows && profileRows[0]) || null;
+
+      // Compatibilidad: si el correo existe en delivery_users sin auth_uid enlazado todavía
+      if (!profile && authUser.email) {
+        const { data: emailRows } = await supabaseAdmin
+          .from('delivery_users')
+          .select('id, role, active')
+          .ilike('email', authUser.email.trim())
+          .limit(1);
+        profile = (emailRows && emailRows[0]) || null;
       }
-    } catch (_) {}
+    } catch (_) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Error verificando permisos de la cuenta.' }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (!profile) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'No autorizado. Cuenta no registrada en el sistema.' }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (profile.active === false) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'No autorizado. Cuenta desactivada.' }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    verifiedUserId = String(profile.id);
+    verifiedRole = String(profile.role || 'repartidor');
   } else {
     // 2) Usuario sin correo: exigir token HMAC-SHA256 firmado en verify-login + verificar usuario activo en BD
     const appToken = (req.headers.get('x-app-token') || '').trim();
