@@ -454,6 +454,10 @@ import {
   findDuplicateTicketRemote,
   getDeletedTicketIdsSet,
   getTVRange,
+  DEFAULT_TV_RANGES,
+  getTVRanges,
+  saveTVRanges,
+  getTVRangeLabels,
   PREDEFINED_TV_INCHES,
   getShifts,
   saveShifts,
@@ -1101,6 +1105,9 @@ function App() {
   const [billingProviderFilter, setBillingProviderFilter] = useState('all');
   const [newAllowedProviders, setNewAllowedProviders] = useState(['eci', 'dormity']);
   const [modulePrice, setModulePrice] = useState(3.81);
+  const [tvRanges, setTvRanges] = useState(() => getTVRanges());
+  const [tvRangesDraft, setTvRangesDraft] = useState(() => getTVRanges());
+  const tvRangeLabels = getTVRangeLabels(tvRanges);
   const [kmPrice, setKmPrice] = useState(0.43);
   const [fuelPrice, setFuelPrice] = useState(1.65);
   const [shiftKmsInput, setShiftKmsInput] = useState('');
@@ -1434,10 +1441,13 @@ function App() {
         label = 'Intento Fallido (GV)';
       } else if (chargeType === 'tv_small') {
         tariffId = 'TV_ENT_49';
-        label = 'Intento Fallido (TV <= 49")';
+        label = `Intento Fallido (TV ${tvRangeLabels.small})`;
       } else if (chargeType === 'tv_large') {
         tariffId = 'TV_ENT_74';
-        label = 'Intento Fallido (TV 50" a 74")';
+        label = `Intento Fallido (TV ${tvRangeLabels.large})`;
+      } else if (chargeType === 'tv_giant') {
+        tariffId = 'TV_ENT_115';
+        label = `Intento Fallido (TV ${tvRangeLabels.giant})`;
       }
 
       if (!tariffId) return [];
@@ -4038,6 +4048,17 @@ function App() {
     };
     const targetUserId = (u && (u.role === 'repartidor' || u.role === 'coordinador')) ? (u.createdBy || 'admin') : (u?.id);
     setModulePrice(getModulePrice(targetUserId) || 3.81);
+    const loadedTvRanges = getTVRanges();
+    setTvRanges(loadedTvRanges);
+    setTvRangesDraft(prev => (
+      prev.smallMax === loadedTvRanges.smallMax &&
+      prev.largeMin === loadedTvRanges.largeMin &&
+      prev.largeMax === loadedTvRanges.largeMax &&
+      prev.giantMin === loadedTvRanges.giantMin &&
+      prev.giantMax === loadedTvRanges.giantMax
+        ? prev
+        : loadedTvRanges
+    ));
     setKmPrice(getKmPrice(targetUserId) || 0.43);
     setFuelPrice(getFuelPrice(targetUserId) || 1.65);
     setAppName(getAppName(targetUserId) || 'My Delivery Team');
@@ -6947,7 +6968,7 @@ function App() {
         ? parseInt(mTask.inches) 
         : (mTask.name.match(/(\d+)"/) 
             ? parseInt(mTask.name.match(/(\d+)"/)[1]) 
-            : (range === '49' ? 43 : range === '74' ? 55 : 75));
+            : (range === '49' ? 43 : range === '74' ? 55 : Math.max(85, tvRanges.giantMin || 83)));
       const brand = mTask.brand || 'Genérica';
 
       let pmType = 'none';
@@ -6988,7 +7009,7 @@ function App() {
         ? parseInt(pmMatch.inches) 
         : (pmMatch.name.match(/(\d+)"/) 
             ? parseInt(pmMatch.name.match(/(\d+)"/)[1]) 
-            : (range === '49' ? 43 : range === '74' ? 55 : 75));
+            : (range === '49' ? 43 : range === '74' ? 55 : Math.max(85, tvRanges.giantMin || 83)));
       const brand = pmMatch.brand || 'Genérica';
 
       const pmType = pmMatch.tariffId.includes('BAS') ? 'basic' : 'complex';
@@ -7025,7 +7046,7 @@ function App() {
         ? parseInt(cuelgueMatch.inches) 
         : (cuelgueMatch.name.match(/(\d+)"/) 
             ? parseInt(cuelgueMatch.name.match(/(\d+)"/)[1]) 
-            : (range === '49' ? 43 : range === '74' ? 55 : 75));
+            : (range === '49' ? 43 : range === '74' ? 55 : Math.max(85, tvRanges.giantMin || 83)));
       const brand = cuelgueMatch.brand || 'Genérica';
 
       let recogidaViejaType = 'none';
@@ -7395,6 +7416,48 @@ function App() {
     saveModulePrice(val, currentUser?.id);
     setModulePrice(val);
     recalculateAllTickets(tariffs, val);
+  };
+
+  const handleSaveTvRanges = async () => {
+    const res = await saveTVRanges(tvRangesDraft);
+    const saved = res.ranges || getTVRanges();
+    setTvRanges(saved);
+    setTvRangesDraft(saved);
+
+    // Actualizar automáticamente los nombres visibles de las 12 tarifas de TV/PM/Cuelgue
+    const lbl = getTVRangeLabels(saved);
+    const nameMap = {
+      TV_ENT_49: `TV ${lbl.small} (Entrega o Recogida)`,
+      TV_ENT_74: `TV ${lbl.large} (Entrega o Recogida)`,
+      TV_ENT_115: `TV ${lbl.giant} (Entrega o Recogida)`,
+      TV_COMB_49: `TV ${lbl.small} (Entrega + Recogida)`,
+      TV_COMB_74: `TV ${lbl.large} (Entrega + Recogida)`,
+      TV_COMB_115: `TV ${lbl.giant} (Entrega + Recogida)`,
+      PM_BAS_49: `PM Básica ${lbl.small}`,
+      PM_BAS_74: `PM Básica ${lbl.large}`,
+      PM_BAS_115: `PM Básica ${lbl.giant}`,
+      PM_COMP_49: `PM Compleja ${lbl.small}`,
+      PM_COMP_74: `PM Compleja ${lbl.large}`,
+      PM_COMP_115: `PM Compleja ${lbl.giant}`,
+      CUELGUE_49: `Cuelgue en Pared ${lbl.small}`,
+      CUELGUE_74: `Cuelgue en Pared ${lbl.large}`,
+      CUELGUE_115: `Cuelgue en Pared ${lbl.giant}`
+    };
+
+    const updatedTariffs = tariffs.map(t => (nameMap[t.id] ? { ...t, name: nameMap[t.id] } : t));
+    setTariffs(updatedTariffs);
+    try {
+      await saveTariffs(updatedTariffs);
+    } catch (e) {
+      console.error('Error actualizando nombres de tarifas de TV:', e);
+    }
+
+    triggerAlert(
+      res.success
+        ? `Tramos de pulgadas guardados (${lbl.small} · ${lbl.large} · ${lbl.giant})`
+        : 'Tramos guardados localmente (error al confirmar en nube)',
+      res.success ? 'success' : 'warning'
+    );
   };
 
   const handleUpdateKmPrice = (newPrice) => {
@@ -8865,9 +8928,19 @@ function App() {
         if (tariff) {
           let name = tariff.name;
           if (newTariffId.startsWith('TV_ENT_') || newTariffId.startsWith('TV_COMB_')) {
-            const approxInches = newRange === '49' ? 43 : newRange === '74' ? 55 : 75;
+            const approxInches = newRange === '49'
+              ? Math.min(43, tvRanges.smallMax || 49)
+              : newRange === '74'
+                ? Math.max(55, tvRanges.largeMin || 50)
+                : Math.max(85, tvRanges.giantMin || 83);
             const actionText = newTariffId.startsWith('TV_COMB_') ? 'Entrega + Recogida' : 'Entrega';
             name = `TV ${approxInches}" (${actionText})`;
+            return {
+              ...task,
+              tariffId: newTariffId,
+              inches: approxInches,
+              name: name
+            };
           }
           return {
             ...task,
@@ -14279,21 +14352,21 @@ function App() {
                                             className={`pill-option ${range === '49' ? 'active' : ''}`}
                                             onClick={() => handleUpdateTicketTvSize(t.id, range, '49')}
                                           >
-                                            Hasta 49"
+                                            {tvRangeLabels.smallShort}
                                           </button>
                                           <button 
                                             type="button" 
                                             className={`pill-option ${range === '74' ? 'active' : ''}`}
                                             onClick={() => handleUpdateTicketTvSize(t.id, range, '74')}
                                           >
-                                            50" a 74"
+                                            {tvRangeLabels.large}
                                           </button>
                                           <button 
                                             type="button" 
                                             className={`pill-option ${range === '115' ? 'active' : ''}`}
                                             onClick={() => handleUpdateTicketTvSize(t.id, range, '115')}
                                           >
-                                            75" a 115"
+                                            {tvRangeLabels.giant}
                                           </button>
                                         </div>
                                       </div>
@@ -22623,12 +22696,12 @@ function App() {
           <table style={tableStyle}>
             <thead><tr><th style={thStyle}>Concepto</th><th style={{ ...thStyle, textAlign: 'right' }}>Unidades</th></tr></thead>
             <tbody>
-              <Row label="PM Básica TV ≤ 49&quot;" val={pmBas49} />
-              <Row label="PM Básica TV 50&quot;-74&quot;" val={pmBas74} />
-              <Row label="PM Básica TV 75&quot;-115&quot;" val={pmBas115} />
-              <Row label="PM Compleja TV ≤ 49&quot;" val={pmComp49} />
-              <Row label="PM Compleja TV 50&quot;-74&quot;" val={pmComp74} />
-              <Row label="PM Compleja TV 75&quot;-115&quot;" val={pmComp115} />
+              <Row label={`PM Básica TV ${tvRangeLabels.smallSym}`} val={pmBas49} />
+              <Row label={`PM Básica TV ${tvRangeLabels.largeDash}`} val={pmBas74} />
+              <Row label={`PM Básica TV ${tvRangeLabels.giantDash}`} val={pmBas115} />
+              <Row label={`PM Compleja TV ${tvRangeLabels.smallSym}`} val={pmComp49} />
+              <Row label={`PM Compleja TV ${tvRangeLabels.largeDash}`} val={pmComp74} />
+              <Row label={`PM Compleja TV ${tvRangeLabels.giantDash}`} val={pmComp115} />
               <Row label="PM Barra de Sonido (PM_BSND)" val={pmBsnd} />
               <Row label="Visita Técnica (VTEC)" val={vtec} />
               {totalPM === 0 && vtec === 0 && <tr><td colSpan={2} style={{ ...tdStyle, textAlign: 'center', color: 'var(--text-muted)' }}>Sin datos en este periodo</td></tr>}
@@ -22642,9 +22715,9 @@ function App() {
           <table style={tableStyle}>
             <thead><tr><th style={thStyle}>Concepto</th><th style={{ ...thStyle, textAlign: 'right' }}>Unidades</th></tr></thead>
             <tbody>
-              <Row label="Cuelgue TV ≤ 49&quot;" val={cueg49} />
-              <Row label="Cuelgue TV 50&quot;-74&quot;" val={cueg74} />
-              <Row label="Cuelgue TV 75&quot;-115&quot;" val={cueg115} />
+              <Row label={`Cuelgue TV ${tvRangeLabels.smallSym}`} val={cueg49} />
+              <Row label={`Cuelgue TV ${tvRangeLabels.largeDash}`} val={cueg74} />
+              <Row label={`Cuelgue TV ${tvRangeLabels.giantDash}`} val={cueg115} />
               <Row label="Cuelgue Barra de Sonido (CUELGUE_BSND)" val={cuegBsnd} />
               {totalCuelgues === 0 && <tr><td colSpan={2} style={{ ...tdStyle, textAlign: 'center', color: 'var(--text-muted)' }}>Sin datos en este periodo</td></tr>}
             </tbody>
@@ -28579,6 +28652,82 @@ function App() {
                   </div>
                 </div>
 
+                {/* Tramos de pulgadas de TV editables */}
+                <div className="block-section" style={{ marginBottom: '20px' }}>
+                  <div className="block-title">📺 Tramos de Pulgadas de Televisores (Editables)</div>
+                  <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '12px' }}>
+                    Define qué pulgadas entran en cada tramo. Al guardar, se actualizan los nombres de tarifas, la clasificación automática y todas las pantallas en todos los dispositivos.
+                  </p>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+                    <div className="input-group" style={{ marginBottom: 0 }}>
+                      <span className="input-label">Medianas — Hasta (")</span>
+                      <input
+                        type="number"
+                        min="10"
+                        max="90"
+                        className="form-input"
+                        value={tvRangesDraft.smallMax}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10) || 0;
+                          setTvRangesDraft(prev => ({ ...prev, smallMax: v, largeMin: v + 1 }));
+                        }}
+                      />
+                    </div>
+                    <div className="input-group" style={{ marginBottom: 0 }}>
+                      <span className="input-label">Grandes — Desde (")</span>
+                      <input
+                        type="number"
+                        min="11"
+                        max="119"
+                        className="form-input"
+                        value={tvRangesDraft.largeMin}
+                        onChange={(e) => setTvRangesDraft(prev => ({ ...prev, largeMin: parseInt(e.target.value, 10) || 0 }))}
+                      />
+                    </div>
+                    <div className="input-group" style={{ marginBottom: 0 }}>
+                      <span className="input-label">Grandes — Hasta (")</span>
+                      <input
+                        type="number"
+                        min="11"
+                        max="120"
+                        className="form-input"
+                        value={tvRangesDraft.largeMax}
+                        onChange={(e) => setTvRangesDraft(prev => ({ ...prev, largeMax: parseInt(e.target.value, 10) || 0 }))}
+                      />
+                    </div>
+                    <div className="input-group" style={{ marginBottom: 0 }}>
+                      <span className="input-label">Gigantes — Desde (")</span>
+                      <input
+                        type="number"
+                        min="12"
+                        max="150"
+                        className="form-input"
+                        value={tvRangesDraft.giantMin}
+                        onChange={(e) => setTvRangesDraft(prev => ({ ...prev, giantMin: parseInt(e.target.value, 10) || 0 }))}
+                      />
+                    </div>
+                    <div className="input-group" style={{ marginBottom: 0 }}>
+                      <span className="input-label">Gigantes — Hasta (")</span>
+                      <input
+                        type="number"
+                        min="12"
+                        max="200"
+                        className="form-input"
+                        value={tvRangesDraft.giantMax}
+                        onChange={(e) => setTvRangesDraft(prev => ({ ...prev, giantMax: parseInt(e.target.value, 10) || 0 }))}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                    <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                      Vista previa: <strong>{getTVRangeLabels(tvRangesDraft).small}</strong> · <strong>{getTVRangeLabels(tvRangesDraft).large}</strong> · <strong>{getTVRangeLabels(tvRangesDraft).giant}</strong>
+                    </span>
+                    <button type="button" className="btn btn-primary" onClick={handleSaveTvRanges}>
+                      Guardar Tramos de Pulgadas
+                    </button>
+                  </div>
+                </div>
+
                 <div className="block-section">
                   <div className="block-title">Ajustes de Geolocalización y Búsqueda</div>
                   <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '15px' }}>
@@ -29626,9 +29775,9 @@ function App() {
                         borderLeft: '2px solid var(--panel-border)', 
                         margin: '2px 0 6px 0' 
                       }}>
-                        <div>• Medianas (&le; 49"): <strong>{summary.tvs49 || 0}</strong></div>
-                        <div>• Grandes (50" a 74"): <strong>{summary.tvs74 || 0}</strong></div>
-                        <div>• Gigantes (75" a 115"): <strong>{summary.tvs115 || 0}</strong></div>
+                        <div>• Medianas ({tvRangeLabels.smallSym}): <strong>{summary.tvs49 || 0}</strong></div>
+                        <div>• Grandes ({tvRangeLabels.large}): <strong>{summary.tvs74 || 0}</strong></div>
+                        <div>• Gigantes ({tvRangeLabels.giant}): <strong>{summary.tvs115 || 0}</strong></div>
                       </div>
                     )}
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
@@ -30065,10 +30214,12 @@ function App() {
                     const gvTariff = tariffs.find(t => t.id === 'ENTREGA_GV');
                     const tvSmallTariff = tariffs.find(t => t.id === 'TV_ENT_49');
                     const tvLargeTariff = tariffs.find(t => t.id === 'TV_ENT_74');
+                    const tvGiantTariff = tariffs.find(t => t.id === 'TV_ENT_115');
                     const pvVal = pvTariff ? pvTariff.value : 3.81;
                     const gvVal = gvTariff ? gvTariff.value : 8.71;
                     const tvSmallVal = tvSmallTariff ? tvSmallTariff.value : 5.23;
                     const tvLargeVal = tvLargeTariff ? tvLargeTariff.value : 12.42;
+                    const tvGiantVal = tvGiantTariff ? tvGiantTariff.value : 25.50;
 
                     return (
                       <div className="input-group">
@@ -30082,8 +30233,9 @@ function App() {
                           <option value="none">No cobrar (0.00 €)</option>
                           <option value="pv">Cobrar PV ({pvVal.toFixed(2)} €)</option>
                           <option value="gv">Cobrar GV ({gvVal.toFixed(2)} €)</option>
-                          <option value="tv_small">Cobrar TV &lt;= 49" ({tvSmallVal.toFixed(2)} €)</option>
-                          <option value="tv_large">Cobrar TV 50" a 74" ({tvLargeVal.toFixed(2)} €)</option>
+                          <option value="tv_small">Cobrar TV {tvRangeLabels.small} ({tvSmallVal.toFixed(2)} €)</option>
+                          <option value="tv_large">Cobrar TV {tvRangeLabels.large} ({tvLargeVal.toFixed(2)} €)</option>
+                          <option value="tv_giant">Cobrar TV {tvRangeLabels.giant} ({tvGiantVal.toFixed(2)} €)</option>
                         </select>
                       </div>
                     );

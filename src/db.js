@@ -1076,6 +1076,13 @@ export function setupRealtimeChannel() {
             syncShiftsFromCloud().catch(() => {});
             return;
           }
+          if (record.key === 'tv_inch_ranges' && record.value) {
+            try {
+              safeStorageSet('delivery_tv_inch_ranges', record.value);
+              notifySync();
+            } catch (e) {}
+            return;
+          }
           if (record.key && (
             record.key.startsWith('fleet_daily_logs_') ||
             record.key.startsWith('fleet_vehicles_') ||
@@ -2623,6 +2630,12 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
 
       const userId = sessionUser ? sessionUser.id : null;
 
+      // Rangos de pulgadas de TV editables (compartidos en la nube para todos los dispositivos)
+      const tvRangesSetting = settings.find(s => s.key === 'tv_inch_ranges');
+      if (tvRangesSetting && tvRangesSetting.value) {
+        safeStorageSet('delivery_tv_inch_ranges', tvRangesSetting.value);
+      }
+
       // Module Price
       if (userId) {
         const mPriceKey = `module_price_${userId}`;
@@ -2971,13 +2984,13 @@ const DEFAULT_TARIFFS = [
 
   // Bloque Televisores - Solo Entrega o Solo Recogida
   { id: 'TV_ENT_49', name: 'TV <= 49" (Entrega o Recogida)', block: 'Televisores', type: 'fixed', value: 5.23 },
-  { id: 'TV_ENT_74', name: 'TV 50" a 74" (Entrega o Recogida)', block: 'Televisores', type: 'fixed', value: 12.42 },
-  { id: 'TV_ENT_115', name: 'TV 75" a 115" (Entrega o Recogida)', block: 'Televisores', type: 'fixed', value: 25.50 },
+  { id: 'TV_ENT_74', name: 'TV 50" a 77" (Entrega o Recogida)', block: 'Televisores', type: 'fixed', value: 12.42 },
+  { id: 'TV_ENT_115', name: 'TV 83" a 115" (Entrega o Recogida)', block: 'Televisores', type: 'fixed', value: 25.50 },
   
   // Bloque Televisores - Entrega + Recogida (Combinado)
   { id: 'TV_COMB_49', name: 'TV <= 49" (Entrega + Recogida)', block: 'Televisores', type: 'fixed', value: 10.46 },
-  { id: 'TV_COMB_74', name: 'TV 50" a 74" (Entrega + Recogida)', block: 'Televisores', type: 'fixed', value: 17.64 },
-  { id: 'TV_COMB_115', name: 'TV 75" a 115" (Entrega + Recogida)', block: 'Televisores', type: 'fixed', value: 30.73 },
+  { id: 'TV_COMB_74', name: 'TV 50" a 77" (Entrega + Recogida)', block: 'Televisores', type: 'fixed', value: 17.65 },
+  { id: 'TV_COMB_115', name: 'TV 83" a 115" (Entrega + Recogida)', block: 'Televisores', type: 'fixed', value: 30.73 },
 
   // Recogida TV Vieja
   { id: 'TV_VIEJA_URB', name: 'Recogida TV Vieja Urbantz', block: 'Televisores', type: 'fixed', value: 5.23 },
@@ -2985,16 +2998,16 @@ const DEFAULT_TARIFFS = [
 
   // Puesta en Marcha (PM)
   { id: 'PM_BAS_49', name: 'PM Básica <= 49"', block: 'Instalaciones', type: 'modules', value: 3 },
-  { id: 'PM_BAS_74', name: 'PM Básica 50" a 74"', block: 'Instalaciones', type: 'modules', value: 3 },
-  { id: 'PM_BAS_115', name: 'PM Básica 75" a 115"', block: 'Instalaciones', type: 'modules', value: 3 },
+  { id: 'PM_BAS_74', name: 'PM Básica 50" a 77"', block: 'Instalaciones', type: 'modules', value: 3 },
+  { id: 'PM_BAS_115', name: 'PM Básica 83" a 115"', block: 'Instalaciones', type: 'modules', value: 3 },
   { id: 'PM_COMP_49', name: 'PM Compleja <= 49"', block: 'Instalaciones', type: 'modules', value: 5 },
-  { id: 'PM_COMP_74', name: 'PM Compleja 50" a 74"', block: 'Instalaciones', type: 'modules', value: 5 },
-  { id: 'PM_COMP_115', name: 'PM Compleja 75" a 115"', block: 'Instalaciones', type: 'modules', value: 5 },
+  { id: 'PM_COMP_74', name: 'PM Compleja 50" a 77"', block: 'Instalaciones', type: 'modules', value: 5 },
+  { id: 'PM_COMP_115', name: 'PM Compleja 83" a 115"', block: 'Instalaciones', type: 'modules', value: 5 },
 
   // Cuelgues
   { id: 'CUELGUE_49', name: 'Cuelgue en Pared <= 49"', block: 'Instalaciones', type: 'modules', value: 8 },
-  { id: 'CUELGUE_74', name: 'Cuelgue en Pared 50" a 74"', block: 'Instalaciones', type: 'modules', value: 10 },
-  { id: 'CUELGUE_115', name: 'Cuelgue en Pared 75" a 115"', block: 'Instalaciones', type: 'modules', value: 10 },
+  { id: 'CUELGUE_74', name: 'Cuelgue en Pared 50" a 77"', block: 'Instalaciones', type: 'modules', value: 10 },
+  { id: 'CUELGUE_115', name: 'Cuelgue en Pared 83" a 115"', block: 'Instalaciones', type: 'modules', value: 10 },
 
   // Otros Elementos
   { id: 'BSND', name: 'Barra de Sonido', block: 'Barras de Sonido', type: 'fixed', value: 5.23 },
@@ -5023,11 +5036,75 @@ export async function resetMonthlyTickets() {
   return await deleteTicketsBatch(idsToDelete);
 }
 
-// Obtener rango de TV según las pulgadas
+// Rangos de pulgadas de TV editables por el usuario (por defecto: <=49", 50"-77", 83"-115")
+export const DEFAULT_TV_RANGES = {
+  smallMax: 49,
+  largeMin: 50,
+  largeMax: 77,
+  giantMin: 83,
+  giantMax: 115
+};
+
+export function normalizeTVRanges(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const smallMax = Math.max(10, Math.min(90, parseInt(src.smallMax, 10) || DEFAULT_TV_RANGES.smallMax));
+  const largeMin = Math.max(smallMax + 1, parseInt(src.largeMin, 10) || (smallMax + 1));
+  const largeMax = Math.max(largeMin, Math.min(120, parseInt(src.largeMax, 10) || DEFAULT_TV_RANGES.largeMax));
+  const giantMin = Math.max(largeMax + 1, parseInt(src.giantMin, 10) || Math.max(largeMax + 1, DEFAULT_TV_RANGES.giantMin));
+  const giantMax = Math.max(giantMin, parseInt(src.giantMax, 10) || DEFAULT_TV_RANGES.giantMax);
+  return { smallMax, largeMin, largeMax, giantMin, giantMax };
+}
+
+export function getTVRanges() {
+  try {
+    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('delivery_tv_inch_ranges') : null;
+    if (stored) return normalizeTVRanges(JSON.parse(stored));
+  } catch (e) {}
+  return { ...DEFAULT_TV_RANGES };
+}
+
+export function getTVRangeLabels(rangesInput) {
+  const r = normalizeTVRanges(rangesInput || getTVRanges());
+  return {
+    small: `<= ${r.smallMax}"`,
+    smallSym: `≤ ${r.smallMax}"`,
+    smallShort: `Hasta ${r.smallMax}"`,
+    large: `${r.largeMin}" a ${r.largeMax}"`,
+    largeDash: `${r.largeMin}"-${r.largeMax}"`,
+    giant: `${r.giantMin}" a ${r.giantMax}"`,
+    giantDash: `${r.giantMin}"-${r.giantMax}"`
+  };
+}
+
+export async function saveTVRanges(rangesInput) {
+  const normalized = normalizeTVRanges(rangesInput);
+  const valStr = JSON.stringify(normalized);
+  safeStorageSet('delivery_tv_inch_ranges', valStr);
+  if (supabase) {
+    try {
+      const { error } = await supabase.from('delivery_settings').upsert({
+        key: 'tv_inch_ranges',
+        value: valStr
+      });
+      if (error) {
+        console.error('Error guardando tv_inch_ranges en Supabase:', error);
+        return { success: false, error, ranges: normalized };
+      }
+      notifySync();
+    } catch (e) {
+      console.error('Error guardando tv_inch_ranges en Supabase:', e);
+      return { success: false, error: e, ranges: normalized };
+    }
+  }
+  return { success: true, ranges: normalized };
+}
+
+// Obtener rango de TV según las pulgadas (usa la configuración editable)
 export function getTVRange(inches) {
   const inch = parseInt(inches, 10);
-  if (inch <= 49) return '49';
-  if (inch <= 74) return '74';
+  const { smallMax, largeMax } = getTVRanges();
+  if (inch <= smallMax) return '49';
+  if (inch <= largeMax) return '74';
   return '115';
 }
 
