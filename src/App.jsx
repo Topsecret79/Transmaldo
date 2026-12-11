@@ -446,7 +446,13 @@ import {
   updateTicketsRouteOrder,
   updateTicketsRouteName,
   updateTicketCompletedGps,
+  updateTicketsCoords,
   clearInMemoryHistoricalTickets,
+  normalizeAddressForDup,
+  areAddressesEquivalentForDup,
+  dedupeTicketsById,
+  findDuplicateTicketRemote,
+  getDeletedTicketIdsSet,
   getTVRange,
   PREDEFINED_TV_INCHES,
   getShifts,
@@ -1735,8 +1741,12 @@ function App() {
   const [editingTicketId, setEditingTicketId] = useState(null);
   const [editingFurgoId, setEditingFurgoId] = useState('');
   // Fix: evita duplicados por doble clic/doble toque al guardar un ticket con
-  // mala conexión — bloquea el botón de guardar mientras la operación está en curso.
+  // mala conexión — bloquea el botón de guardar mientras la operación está en curso,
+  // y los refs síncronos impiden cualquier doble entrada antes del primer re-render.
   const [isSubmittingTicket, setIsSubmittingTicket] = useState(false);
+  const isSubmittingTicketRef = useRef(false);
+  const isBatchProcessingRef = useRef(false);
+  const supportActionRef = useRef(false);
 
   // Estados del Formulario
   const [customerName, setCustomerName] = useState(() => getDraftVal('customerName', ''));
@@ -1897,36 +1907,27 @@ function App() {
       setDuplicateWarning(null);
       return;
     }
-    
-    const normalize = (str) => {
-      if (!str) return '';
-      let s = str.toLowerCase()
-        .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-        .replace(/\bcalle\b|\bc\/\b|\bc\.\b/gi, 'c')
-        .replace(/\bavenida\b|\bavda\b|\bav\b/gi, 'av')
-        .replace(/\bplaza\b|\bpl\b/gi, 'pl')
-        .replace(/[^a-z0-9]/g, '');
-      return s;
-    };
 
-    const normInput = normalize(address);
-    if (normInput.length < 5) {
+    const normInput = normalizeAddressForDup(address);
+    if (normInput.length < 4) {
       setDuplicateWarning(null);
       return;
     }
 
-    const dayTickets = tickets.filter(t => t.date === ticketDate);
+    // Buscar en TODAS las paradas conocidas de ese día (incluso en otra furgoneta)
+    const allLocal = getTickets() || [];
+    const dayTickets = allLocal.filter(t => t && t.date === ticketDate);
     const duplicate = dayTickets.find(t => {
-      if (editingTicketId && t.id === editingTicketId) return false;
-      const normTicket = normalize(t.address);
-      return normTicket === normInput || (normTicket.length > 8 && normInput.length > 8 && (normTicket.includes(normInput) || normInput.includes(normTicket)));
+      if (editingTicketId && String(t.id) === String(editingTicketId)) return false;
+      return areAddressesEquivalentForDup(t.address, address);
     });
 
     if (duplicate) {
-      const driverLabel = users.find(u => u.id === duplicate.furgoId)?.label || duplicate.furgoId;
+      const driverLabel = users.find(u => u.id === duplicate.furgoId)?.label || duplicate.furgoLabel || duplicate.furgoId;
       setDuplicateWarning({
         id: duplicate.id,
-        clientName: duplicate.clientName || 'Cliente sin nombre',
+        clientName: duplicate.customerName || 'Cliente sin nombre',
+        address: duplicate.address || address,
         routeName: duplicate.routeName || 'Sin ruta',
         driver: driverLabel
       });
@@ -2141,17 +2142,19 @@ function App() {
     const targetLower = String(targetFurgoId).toLowerCase();
     const userObj = (users || []).find(u => u && u.id === targetFurgoId);
     const labelLower = userObj?.label ? String(userObj.label).toLowerCase() : '';
-    const matchesFurgo = t.furgoId === targetFurgoId || (t.furgoId && String(t.furgoId).toLowerCase() === targetLower);
-    const matchesRoute = t.routeName && (
-      t.routeName.toLowerCase() === targetLower ||
-      t.routeName.toLowerCase().includes(targetLower) ||
-      (labelLower && (t.routeName.toLowerCase() === labelLower || t.routeName.toLowerCase().includes(labelLower)))
-    );
+    // Si el ticket ya tiene furgoId explícito, la coincidencia es estricta por furgoId (evita doble conteo visual entre rutas)
+    if (t.furgoId) {
+      return String(t.furgoId).toLowerCase() === targetLower;
+    }
     const matchesLabel = t.furgoLabel && (
       t.furgoLabel.toLowerCase() === targetLower ||
       (labelLower && t.furgoLabel.toLowerCase() === labelLower)
     );
-    return Boolean(matchesFurgo || matchesRoute || matchesLabel);
+    const matchesRoute = t.routeName && (
+      t.routeName.toLowerCase() === targetLower ||
+      (labelLower && t.routeName.toLowerCase() === labelLower)
+    );
+    return Boolean(matchesLabel || matchesRoute);
   };
 
   const matchesMapFurgoFilter = (t) => {
@@ -2823,16 +2826,26 @@ function App() {
     }
   }, []);
 
-  // Control de estado ocupado (modales o formularios críticos abiertos) para posponer
+  // Control de estado ocupado (modales, guardados, ediciones o lotes en curso) para posponer
   // recargas automáticas del Service Worker hasta que el usuario termine su acción.
   useEffect(() => {
-    const isBusy = Boolean(showShiftModal || plannedShiftModalOpen || editingAssignment || obsModalTicketId);
+    const isBusy = Boolean(
+      showShiftModal ||
+      plannedShiftModalOpen ||
+      editingAssignment ||
+      obsModalTicketId ||
+      isSubmittingTicket ||
+      isBatchProcessing ||
+      editingTicketId ||
+      isOptimizing ||
+      isMovingRouteDate
+    );
     window.__isAppBusyForReload = isBusy;
     if (!isBusy && window.__pendingSwReload) {
       window.__pendingSwReload = false;
       window.location.reload();
     }
-  }, [showShiftModal, plannedShiftModalOpen, editingAssignment, obsModalTicketId]);
+  }, [showShiftModal, plannedShiftModalOpen, editingAssignment, obsModalTicketId, isSubmittingTicket, isBatchProcessing, editingTicketId, isOptimizing, isMovingRouteDate]);
 
   // Detecta cuando el usuario llega desde el enlace de recuperación de contraseña
   // (correo enviado por Supabase Auth) para mostrarle el formulario de nueva contraseña.
@@ -3078,7 +3091,7 @@ function App() {
         // Si estuvo en segundo plano > 15s, forzar reconexión limpia del canal Realtime
         // para eliminar sockets "zombis" de iOS/Android que aparentan estar conectados.
         await checkAndReconnectIfNeeded(hiddenDurationMs > 15000);
-        await handleRefresh(true);
+        await handleRefresh(false);
       }
     };
 
@@ -3086,7 +3099,7 @@ function App() {
       setIsOnlineState(typeof navigator !== 'undefined' ? navigator.onLine : true);
       if (document.visibilityState === 'visible') {
         await checkAndReconnectIfNeeded(true);
-        await handleRefresh(true);
+        await handleRefresh(false);
       }
     };
 
@@ -3332,6 +3345,8 @@ function App() {
 
   // ─── MAPA PRINCIPAL (Mapbox GL JS) — Admin y Repartidor ───────────────────
   useEffect(() => {
+    let mapEffectCancelled = false;
+    let cleanupMapReadyListeners = null;
     window.handleChangeMapStopOrder = (ticketId, targetValue) => {
       const ticketToMove = tickets.find(tk => tk && tk.id === ticketId);
       if (ticketToMove) {
@@ -3598,6 +3613,7 @@ function App() {
             const srcId = 'route-' + fid + '-' + targetDate;
             fetchRoadRoute(coords)
               .then(roadData => {
+                if (mapEffectCancelled) return;
                 const geoCoords = (roadData?.geometry?.length > 0) ? roadData.geometry.map(([lat, lng]) => [lng, lat]) : coords.map(c => [c.lng, c.lat]);
                 if (!map || !map.isStyleLoaded()) return;
                 if (!map.getSource(srcId)) {
@@ -3611,6 +3627,7 @@ function App() {
                 setRouteStats(prev => ({ ...prev, [fid]: { distance: roadData?.distance, duration: roadData?.duration } }));
               })
               .catch(() => {
+                if (mapEffectCancelled) return;
                 const geoCoords = coords.map(c => [c.lng, c.lat]);
                 const fbId = srcId + '-fb';
                 if (!map || !map.isStyleLoaded() || map.getSource(fbId)) return;
@@ -3715,9 +3732,8 @@ function App() {
         map.resize();
       };
       let readyHandled = false;
-      let cleanupMapReadyListeners = null;
       const onMapReady = () => {
-        if (readyHandled) return;
+        if (readyHandled || mapEffectCancelled) return;
         readyHandled = true;
         if (cleanupMapReadyListeners) cleanupMapReadyListeners();
         renderMapContent();
@@ -3726,10 +3742,12 @@ function App() {
       // Renderizado inmediato de marcadores DOM: los marcadores HTML de Mapbox
       // NO dependen de la carga de vector tiles. Dibujarlos de inmediato evita que
       // el mapa quede en blanco si el evento 'load' o 'style.load' ya ocurrió.
-      renderMapContent();
-      try { map.resize(); } catch(e){}
+      if (!mapEffectCancelled) {
+        renderMapContent();
+        try { map.resize(); } catch(e){}
+      }
 
-      if (!map.isStyleLoaded()) {
+      if (!mapEffectCancelled && !map.isStyleLoaded()) {
         cleanupMapReadyListeners = () => {
           try {
             map.off('load', onMapReady);
@@ -3743,6 +3761,8 @@ function App() {
       }
     }, 100);
     return () => {
+      mapEffectCancelled = true;
+      if (cleanupMapReadyListeners) cleanupMapReadyListeners();
       clearTimeout(timer);
       clearInterval(fallbackPollInterval);
       delete window.handleChangeMapStopOrder;
@@ -3785,7 +3805,7 @@ function App() {
       setSearchStrictCity(false);
     }
     try {
-      const rawTickets = getTickets() || [];
+      const rawTickets = dedupeTicketsById(getTickets() || []);
       const rawTariffs = getTariffs() || [];
       const rawUsers = getUsers() || [];
       const rawShifts = getShifts() || [];
@@ -4736,8 +4756,19 @@ function App() {
       }
     });
 
-    // 5. Limpiar caché histórica en RAM y estado React
+    // 5. Limpiar caché histórica en RAM, campos del formulario y estado React
     clearInMemoryHistoricalTickets();
+    setCustomerName('');
+    setPhone('');
+    setAddress('');
+    setPostcode('');
+    setNotes('');
+    setFormTvs([]);
+    setOtherQuantities({});
+    setOtherActions({});
+    setOtherDescriptions({});
+    setCustomExtras([]);
+    setCustomDormityItems([]);
     setCurrentUser(null);
     setAppName('My Delivery Team');
     setAppNameInput('My Delivery Team');
@@ -4745,6 +4776,7 @@ function App() {
     setRouteEndAddr(getRouteEndAddr());
     setActiveTab('');
     setEditingTicketId(null);
+    setTimeout(() => localStorage.removeItem('delivery_form_draft'), 0);
     setTickets([]);
     setTariffs([]);
     setUsers([]);
@@ -5258,14 +5290,15 @@ function App() {
   };
 
   const handleMoveTicketOrder = async (ticketId, direction) => {
-    const ticketA = tickets.find(t => t.id === ticketId);
+    const freshAll = getTickets() || [];
+    const ticketA = freshAll.find(t => t && String(t.id) === String(ticketId));
     if (!ticketA) return;
 
     const dayTickets = sortTicketsByRouteOrder(
-      tickets.filter(t => t.date === ticketA.date && t.furgoId === ticketA.furgoId)
+      freshAll.filter(t => t && t.date === ticketA.date && t.furgoId === ticketA.furgoId)
     );
 
-    const idx = dayTickets.findIndex(t => t.id === ticketId);
+    const idx = dayTickets.findIndex(t => String(t.id) === String(ticketId));
     if (idx === -1) return;
 
     if (direction === 'up' && idx === 0) return;
@@ -5280,7 +5313,7 @@ function App() {
 
     const orderMap = {};
     newDayList.forEach((t, i) => {
-      orderMap[t.id] = i + 1;
+      orderMap[String(t.id)] = i + 1;
     });
 
     const orderUpdates = newDayList.map((t, i) => ({
@@ -5290,14 +5323,14 @@ function App() {
 
     setTickets(prev => prev.map(t => {
       if (t && t.date === ticketA.date && t.furgoId === ticketA.furgoId) {
-        const newOrder = orderMap[t.id] || t.routeOrder || 1;
+        const newOrder = orderMap[String(t.id)] || t.routeOrder || 1;
         return { ...t, routeOrder: Number(newOrder) };
       }
       return t;
     }));
 
     try {
-      updateTicketsRouteOrder(orderUpdates);
+      await updateTicketsRouteOrder(orderUpdates);
       saveRouteManualStatus(ticketA.furgoId, ticketA.date, true);
     } catch (e) {
       console.error("Error saving manual route order:", e);
@@ -5404,16 +5437,20 @@ function App() {
   // Procesar envío del formulario (Nuevo o Edición)
   const handleFormSubmit = async (e) => {
     e.preventDefault();
+    // Candado síncrono inmediato contra doble toque / doble Enter antes de cualquier await
+    if (isSubmittingTicketRef.current) return;
     if (!customerName.trim() || !address.trim()) {
       triggerAlert('Por favor, rellena el cliente y dirección', 'error');
       return;
     }
 
-    if (duplicateWarning) {
+    let userConfirmedDuplicate = false;
+    if (!editingTicketId && duplicateWarning) {
       const confirmSave = window.confirm(
-        `⚠️ DIRECCIÓN DUPLICADA DETECTADA\n\nYa existe una parada registrada para hoy (${ticketDate}) con esta misma dirección:\n- Cliente: ${duplicateWarning.clientName}\n- Ruta: ${duplicateWarning.routeName}\n- Chofer: ${duplicateWarning.driver}\n\n¿Estás seguro de que deseas guardar este reparto de todas formas?`
+        `⚠️ DIRECCIÓN DUPLICADA DETECTADA\n\nYa existe una parada registrada para hoy (${ticketDate}) con esta misma dirección:\n- Cliente: ${duplicateWarning.clientName}\n- Dirección: ${duplicateWarning.address || address}\n- Ruta: ${duplicateWarning.routeName}\n- Chofer / Furgo: ${duplicateWarning.driver}\n\n¿Estás seguro de que es un SEGUNDO pedido distinto y deseas guardarlo de todas formas?`
       );
       if (!confirmSave) return;
+      userConfirmedDuplicate = true;
     }
 
     const checkFurgoId = editingTicketId ? editingFurgoId : currentUser.id;
@@ -5669,15 +5706,19 @@ function App() {
       return;
     }
 
-    // Encontrar el ID de la furgoneta correspondiente a la ruta seleccionada (ticketRoute)
-    // Buscamos comparando tanto por etiqueta (label) como por identificador (id) de manera insensible a mayúsculas
+    // Encontrar el ID de la furgoneta correspondiente:
+    // FIX CRÍTICO v330: al editar una parada (editingTicketId), el selector actualiza editingFurgoId,
+    // por lo que debemos priorizar editingFurgoId en lugar del viejo ticketRoute para que reasignar
+    // de furgoneta funcione siempre de verdad.
     const targetUser = users.find(u => 
       u.label.toLowerCase() === ticketRoute.toLowerCase() || 
       u.id.toLowerCase() === ticketRoute.toLowerCase()
     );
     const assignedFurgoId = currentUser?.role === 'repartidor'
       ? currentUser.id
-      : (targetUser ? targetUser.id : (editingTicketId ? editingFurgoId : currentUser.id));
+      : (editingTicketId && editingFurgoId
+          ? editingFurgoId
+          : (targetUser ? targetUser.id : currentUser.id));
 
     let activeServiceType = serviceType;
     if (activeServiceType === 'entrega' && formTvs.length > 0) {
@@ -5885,54 +5926,72 @@ function App() {
       createdBy: editingTicketId ? undefined : (currentUser?.id || 'admin')
     };
 
-    // Intentar obtener las coordenadas desde la verificación previa, o geocodificar en el momento
-    let coords = null;
-    if (addressVerification.status === 'success' && addressVerification.coords) {
-      coords = addressVerification.coords;
-    } else {
-      try {
-        coords = await geocodeAddress(address.trim());
-      } catch (err) {
-        console.error("Error geocodificando la dirección:", err);
-      }
-    }
-
-    if (coords) {
-      ticketData.lat = coords.lat;
-      ticketData.lng = coords.lng;
-      if (coords.displayName) {
-        ticketData.address = getShortAddressString(coords.displayName);
-      }
-      if (coords.postcode && !ticketData.postcode) {
-        ticketData.postcode = coords.postcode;
-      }
-    }
-
-    // Fix: si la ruta ya tiene un orden manual establecido, la nueva parada
-    // se coloca automáticamente al FINAL de ese orden (maxOrder + 1) en lugar
-    // de quedar sin posición (null), lo que antes causaba que se mezclara con
-    // el orden existente o lo perturbara al cargar el mapa.
-    if (!editingTicketId && ticketData.furgoId && ticketData.date) {
-      const isManualRoute = getRouteManualStatus(ticketData.furgoId, ticketData.date);
-      if (isManualRoute) {
-        const existingDayTickets = tickets.filter(
-          t => t && t.furgoId === ticketData.furgoId && t.date === ticketData.date
-        );
-        const maxOrder = existingDayTickets.reduce((max, t) => {
-          const ord = (t.routeOrder !== undefined && t.routeOrder !== null && t.routeOrder !== '')
-            ? Number(t.routeOrder) : 0;
-          return ord > max ? ord : max;
-        }, 0);
-        ticketData.routeOrder = maxOrder + 1;
-      }
-    }
-
-    // Fix: se bloquea el botón desde aquí (protección contra doble clic/doble
-    // toque) y se espera la confirmación real del guardado antes de avisar éxito
-    // y limpiar el formulario — antes se asumía éxito sin comprobar la respuesta.
+    // Bloquear inmediatamente ANTES de geocodificar o consultar Supabase (cero doble envío)
+    isSubmittingTicketRef.current = true;
     setIsSubmittingTicket(true);
     try {
-      const isEditMode = !!editingTicketId || (ticketData.id && tickets.some(t => String(t.id) === String(ticketData.id)));
+      // Intentar obtener las coordenadas desde la verificación previa, o geocodificar en el momento
+      let coords = null;
+      if (addressVerification.status === 'success' && addressVerification.coords) {
+        coords = addressVerification.coords;
+      } else {
+        try {
+          coords = await geocodeAddress(address.trim());
+        } catch (err) {
+          console.error("Error geocodificando la dirección:", err);
+        }
+      }
+
+      if (coords) {
+        ticketData.lat = coords.lat;
+        ticketData.lng = coords.lng;
+        if (coords.displayName) {
+          ticketData.address = getShortAddressString(coords.displayName);
+        }
+        if (coords.postcode && !ticketData.postcode) {
+          ticketData.postcode = coords.postcode;
+        }
+      }
+
+      const isEditMode = !!editingTicketId || (ticketData.id && (getTickets() || []).some(t => String(t.id) === String(ticketData.id)));
+
+      // Verificación anti-duplicado EN VIVO contra Supabase (incluye otras furgonetas y paradas creadas hace segundos en otros móviles)
+      if (!isEditMode && !userConfirmedDuplicate) {
+        const remoteDup = await findDuplicateTicketRemote(
+          ticketData.date,
+          ticketData.address,
+          ticketData.customerName,
+          null
+        );
+        if (remoteDup) {
+          const dupDriver = users.find(u => u.id === remoteDup.furgoId)?.label || remoteDup.furgoLabel || remoteDup.furgoId || 'Otra ruta';
+          const statusLabel = remoteDup.status === 'success' ? 'Entregada' : (remoteDup.status === 'failed' ? 'Fallida' : 'Pendiente');
+          const confirmRemote = window.confirm(
+            `⚠️ POSIBLE PARADA DUPLICADA DETECTADA EN LA NUBE\n\nYa existe una parada el ${ticketData.date} que coincide con esta dirección o cliente:\n• Cliente: ${remoteDup.customerName || 'Sin nombre'}\n• Dirección: ${remoteDup.address || ''}\n• Furgoneta / Ruta: ${dupDriver} (${remoteDup.routeName || '-'})\n• Estado: ${statusLabel}\n\n¿Deseas crearla de todas formas (por ejemplo, si son dos pedidos distintos)?`
+          );
+          if (!confirmRemote) {
+            return;
+          }
+          userConfirmedDuplicate = true;
+        }
+      }
+
+      // Si la ruta ya tiene orden manual establecido, colocar la nueva parada al final (maxOrder + 1)
+      if (!isEditMode && ticketData.furgoId && ticketData.date) {
+        const isManualRoute = getRouteManualStatus(ticketData.furgoId, ticketData.date);
+        if (isManualRoute) {
+          const existingDayTickets = (getTickets() || []).filter(
+            t => t && t.furgoId === ticketData.furgoId && t.date === ticketData.date
+          );
+          const maxOrder = existingDayTickets.reduce((max, t) => {
+            const ord = (t.routeOrder !== undefined && t.routeOrder !== null && t.routeOrder !== '')
+              ? Number(t.routeOrder) : 0;
+            return ord > max ? ord : max;
+          }, 0);
+          ticketData.routeOrder = maxOrder + 1;
+        }
+      }
+
       if (isEditMode) {
         const targetId = editingTicketId || ticketData.id;
         const result = await updateTicket({ ...ticketData, id: targetId });
@@ -5944,26 +6003,24 @@ function App() {
         cancelEditing();
         loadData();
       } else {
-        const result = await addTicket(ticketData);
+        // Limpiar el borrador antes de esperar la red para que una recarga nunca reenvíe el mismo reparto
+        const draftBackup = localStorage.getItem('delivery_form_draft');
+        localStorage.removeItem('delivery_form_draft');
+        const result = await addTicket(ticketData, { allowDuplicate: userConfirmedDuplicate });
         if (!result || (!result.success && !result.savedLocally)) {
+          if (draftBackup) safeStorageSet('delivery_form_draft', draftBackup);
           triggerAlert('No se pudo guardar el reparto (sin conexión o error del servidor). Vuelve a intentarlo.', 'error');
           return;
         }
-        if (result.success) {
+        if (result.deduplicated) {
+          triggerAlert('Parada actualizada (se evitó crear un duplicado)', 'success');
+        } else if (result.success) {
           triggerAlert('Registro guardado con éxito');
         } else {
           triggerAlert('Reparto guardado en el móvil (se subirá automáticamente al recuperar cobertura)', 'warning');
         }
         // Resetear
         localStorage.removeItem('delivery_form_draft');
-        // Fix defensivo: el guardado automático de borrador (más abajo, en el
-        // useEffect que sigue a customerName/customExtras/etc.) podía volver a
-        // escribir un borrador con los datos ANTIGUOS justo después de este
-        // removeItem, si llegaba a ejecutarse con los valores de estado aún
-        // no actualizados (React agrupa las actualizaciones de estado, no son
-        // instantáneas). Se vuelve a vaciar una vez más, después de que React
-        // haya terminado de aplicar todos los cambios, para asegurar que la
-        // última palabra la tiene siempre "borrador vacío".
         setTimeout(() => localStorage.removeItem('delivery_form_draft'), 0);
         setCustomerName('');
         setPhone('');
@@ -6014,6 +6071,7 @@ function App() {
       console.error("Error guardando el reparto:", err);
       triggerAlert('Ocurrió un error inesperado al guardar el reparto. Inténtalo de nuevo.', 'error');
     } finally {
+      isSubmittingTicketRef.current = false;
       setIsSubmittingTicket(false);
     }
   };
@@ -6070,6 +6128,7 @@ function App() {
       }
 
       const ticketsWithCoords = [];
+      const coordsToPersist = [];
       for (const t of dayTickets) {
         let lat = t.lat ? parseFloat(t.lat) : null;
         let lng = t.lng ? parseFloat(t.lng) : null;
@@ -6079,9 +6138,7 @@ function App() {
           if (res && res.lat && res.lng) {
             lat = parseFloat(res.lat);
             lng = parseFloat(res.lng);
-            t.lat = lat;
-            t.lng = lng;
-            updateTicket(t);
+            coordsToPersist.push({ id: t.id, lat, lng });
           }
         }
         
@@ -6090,6 +6147,9 @@ function App() {
         } else {
           ticketsWithCoords.push({ ...t, lat: startCoords.lat, lng: startCoords.lng });
         }
+      }
+      if (coordsToPersist.length > 0) {
+        await updateTicketsCoords(coordsToPersist);
       }
 
       const getDistance = (c1, c2) => {
@@ -6371,6 +6431,7 @@ function App() {
 
       const geocodeAndFormat = async (ticketsList) => {
         const listWithCoords = [];
+        const coordsToPersist = [];
         for (const t of ticketsList) {
           let lat = t.lat ? parseFloat(t.lat) : null;
           let lng = t.lng ? parseFloat(t.lng) : null;
@@ -6379,9 +6440,7 @@ function App() {
             if (res && res.lat && res.lng) {
               lat = parseFloat(res.lat);
               lng = parseFloat(res.lng);
-              t.lat = lat;
-              t.lng = lng;
-              updateTicket(t);
+              coordsToPersist.push({ id: t.id, lat, lng });
             }
           }
           if (lat !== null && lng !== null && !isNaN(lat) && !isNaN(lng)) {
@@ -6389,6 +6448,9 @@ function App() {
           } else {
             listWithCoords.push({ ...t, lat: startCoords.lat, lng: startCoords.lng });
           }
+        }
+        if (coordsToPersist.length > 0) {
+          await updateTicketsCoords(coordsToPersist);
         }
         return listWithCoords;
       };
@@ -6548,17 +6610,18 @@ function App() {
   };
 
   const handleProcessBatchAddresses = async () => {
+    if (isBatchProcessingRef.current) return;
     if (!batchAddressText.trim()) {
       triggerAlert('Por favor introduce o pega la lista de direcciones', 'error');
       return;
     }
 
-    const lines = batchAddressText
+    const rawLines = batchAddressText
       .split('\n')
       .map(line => line.replace(/^[\s\d.•\-*]+/, '').trim())
       .filter(line => line.length > 2);
 
-    if (lines.length === 0) {
+    if (rawLines.length === 0) {
       triggerAlert('No se encontraron direcciones válidas en el texto introducido', 'error');
       return;
     }
@@ -6581,90 +6644,126 @@ function App() {
       return;
     }
 
+    // Deduplicar líneas repetidas dentro del propio texto pegado Y contra paradas ya existentes ese día en esta furgo
+    const existingRouteDay = (getTickets() || []).filter(t => t && t.furgoId === targetFurgo && t.date === targetDate);
+    const seenAddrs = existingRouteDay.map(t => t.address).filter(Boolean);
+    const lines = [];
+    let skippedDupCount = 0;
+    for (const line of rawLines) {
+      const alreadyExists = seenAddrs.some(a => areAddressesEquivalentForDup(a, line));
+      if (alreadyExists) {
+        skippedDupCount++;
+        continue;
+      }
+      seenAddrs.push(line);
+      lines.push(line);
+    }
+
+    if (lines.length === 0) {
+      triggerAlert(`Todas las direcciones pegadas (${skippedDupCount}) ya estaban registradas en esta ruta para el ${targetDate}.`, 'warning');
+      return;
+    }
+
+    isBatchProcessingRef.current = true;
     setIsBatchProcessing(true);
     setBatchProgress({ current: 0, total: lines.length, currentAddress: lines[0] });
 
     let successCount = 0;
+    try {
+      const baseStopNum = existingRouteDay.length;
+      for (let i = 0; i < lines.length; i++) {
+        const addrLine = lines[i];
+        setBatchProgress({ current: i + 1, total: lines.length, currentAddress: addrLine });
 
-    for (let i = 0; i < lines.length; i++) {
-      const addrLine = lines[i];
-      setBatchProgress({ current: i + 1, total: lines.length, currentAddress: addrLine });
+        let coords = null;
+        try {
+          coords = await geocodeAddress(addrLine);
+        } catch (err) {
+          console.warn(`Error geocodificando [${addrLine}]:`, err);
+        }
 
-      let coords = null;
-      try {
-        coords = await geocodeAddress(addrLine);
-      } catch (err) {
-        console.warn(`Error geocodificando [${addrLine}]:`, err);
+        const formattedName = `Parada #${baseStopNum + i + 1}`;
+        const finalAddress = coords && coords.displayName ? getShortAddressString(coords.displayName) : addrLine;
+
+        // Comprobar también tras geocodificar si la dirección resuelta coincide con otra ya creada hoy
+        const postGeoExists = (getTickets() || []).some(
+          t => t && t.furgoId === targetFurgo && t.date === targetDate && areAddressesEquivalentForDup(t.address, finalAddress)
+        );
+        if (postGeoExists) {
+          skippedDupCount++;
+          continue;
+        }
+
+        const newTicketData = {
+          furgoId: targetFurgo,
+          date: targetDate,
+          customerName: formattedName,
+          phone: '',
+          address: finalAddress,
+          postcode: (coords && coords.postcode) ? coords.postcode : '',
+          notes: '',
+          codAmount: 0,
+          provider: effectiveTicketProviderBatch || 'eci',
+          tasks: [],
+          routeName: targetRouteName,
+          createdBy: currentUser?.id || 'admin'
+        };
+
+        if (coords && coords.lat && coords.lng) {
+          newTicketData.lat = parseFloat(coords.lat);
+          newTicketData.lng = parseFloat(coords.lng);
+        }
+
+        await addTicket(newTicketData);
+        successCount++;
       }
 
-      const formattedName = `Parada #${i + 1}`;
-      const finalAddress = coords && coords.displayName ? getShortAddressString(coords.displayName) : addrLine;
-
-      const newTicketData = {
-        furgoId: targetFurgo,
-        date: targetDate,
-        customerName: formattedName,
-        phone: '',
-        address: finalAddress,
-        postcode: (coords && coords.postcode) ? coords.postcode : '',
-        notes: '',
-        codAmount: 0,
-        provider: effectiveTicketProviderBatch || 'eci',
-        tasks: [],
-        routeName: targetRouteName,
-        createdBy: currentUser?.id || 'admin'
-      };
-
-      if (coords && coords.lat && coords.lng) {
-        newTicketData.lat = parseFloat(coords.lat);
-        newTicketData.lng = parseFloat(coords.lng);
+      // Si la ruta ya tiene orden manual, colocar las nuevas paradas al final sin alterar el orden existente
+      const isBatchRouteManual = getRouteManualStatus(targetFurgo, targetDate);
+      if (isBatchRouteManual) {
+        const updatedAllTickets = getTickets();
+        const dayTicketsAfterBatch = updatedAllTickets.filter(
+          t => t && t.furgoId === targetFurgo && t.date === targetDate
+        );
+        const needsOrder = dayTicketsAfterBatch.filter(
+          t => t.routeOrder === null || t.routeOrder === undefined || t.routeOrder === ''
+        );
+        if (needsOrder.length > 0) {
+          const maxExisting = dayTicketsAfterBatch.reduce((max, t) => {
+            const ord = (t.routeOrder !== undefined && t.routeOrder !== null && t.routeOrder !== '')
+              ? Number(t.routeOrder) : 0;
+            return ord > max ? ord : max;
+          }, 0);
+          let counter = maxExisting + 1;
+          const orderUpdates = [];
+          updatedAllTickets.forEach(t => {
+            if (t && t.furgoId === targetFurgo && t.date === targetDate &&
+                (t.routeOrder === null || t.routeOrder === undefined || t.routeOrder === '')) {
+              orderUpdates.push({ id: t.id, routeOrder: counter++ });
+            }
+          });
+          await updateTicketsRouteOrder(orderUpdates);
+        }
+      } else {
+        try {
+          await autoOptimizeRemainingRoute(targetFurgo, targetDate);
+        } catch (e) {
+          console.warn("Error optimizando ruta en lote:", e);
+        }
       }
 
-      await addTicket(newTicketData);
-      successCount++;
+      setShowBatchAddressModal(false);
+      setBatchAddressText('');
+      const dupMsg = skippedDupCount > 0 ? ` (${skippedDupCount} duplicada(s) omitida(s))` : '';
+      triggerAlert(`¡Lote procesado con éxito! Se han registrado ${successCount} paradas${dupMsg}.`, 'success');
+      loadData();
+    } catch (batchErr) {
+      console.error('Error procesando lote de direcciones:', batchErr);
+      triggerAlert('Ocurrió un error procesando el lote. Revisa las paradas guardadas.', 'error');
+    } finally {
+      isBatchProcessingRef.current = false;
+      setIsBatchProcessing(false);
     }
-
-    // Fix: si la ruta ya tiene un orden manual, NO auto-optimizar — preservar
-    // el orden manual del administrador y colocar las nuevas paradas al final.
-    const isBatchRouteManual = getRouteManualStatus(targetFurgo, targetDate);
-    if (isBatchRouteManual) {
-      // Reasignar posiciones a las nuevas paradas añadidas al final
-      const updatedAllTickets = getTickets();
-      const dayTicketsAfterBatch = updatedAllTickets.filter(
-        t => t && t.furgoId === targetFurgo && t.date === targetDate
-      );
-      const needsOrder = dayTicketsAfterBatch.filter(
-        t => t.routeOrder === null || t.routeOrder === undefined || t.routeOrder === ''
-      );
-      if (needsOrder.length > 0) {
-        const maxExisting = dayTicketsAfterBatch.reduce((max, t) => {
-          const ord = (t.routeOrder !== undefined && t.routeOrder !== null && t.routeOrder !== '')
-            ? Number(t.routeOrder) : 0;
-          return ord > max ? ord : max;
-        }, 0);
-        let counter = maxExisting + 1;
-        const orderUpdates = [];
-        updatedAllTickets.forEach(t => {
-          if (t && t.furgoId === targetFurgo && t.date === targetDate &&
-              (t.routeOrder === null || t.routeOrder === undefined || t.routeOrder === '')) {
-            orderUpdates.push({ id: t.id, routeOrder: counter++ });
-          }
-        });
-        await updateTicketsRouteOrder(orderUpdates);
-      }
-    } else {
-      try {
-        await autoOptimizeRemainingRoute(targetFurgo, targetDate);
-      } catch (e) {
-        console.warn("Error optimizando ruta en lote:", e);
-      }
-    }
-
-    setIsBatchProcessing(false);
-    setShowBatchAddressModal(false);
-    setBatchAddressText('');
-    triggerAlert(`¡Lote procesado con éxito! Se han registrado ${successCount} paradas sin límite y optimizado la ruta.`, 'success');
-    loadData();
   };
 
   const renderBatchAddressModal = () => {
@@ -6822,6 +6921,8 @@ function App() {
     setNotes(parsed.cleanNotes);
     setShowCod(ticket.codAmount > 0);
     setTicketRoute(ticket.furgoLabel || users.find(u => u.id === ticket.furgoId)?.label || ticket.furgoId);
+    // FIX v330: restaurar el nombre de ruta original de la parada editada para no contaminarlo con otra ruta abierta
+    setRouteName(ticket.routeName || '');
 
     // Reconstruir TVs y otros artículos a partir de las tareas guardadas en el ticket
     const tempTvs = [];
@@ -7353,56 +7454,25 @@ function App() {
       );
     }
 
-    const changedTickets = [];
-    const updatedTickets = candidates.map(c => {
-      if (!c.didChange) return c.original;
-      if (c.isPast && !includePastDates) return c.original;
-      changedTickets.push(c.updated);
-      return c.updated;
-    });
+    const delSetRecalc = getDeletedTicketIdsSet();
+    const changedIdSet = new Set();
+    const updatedTickets = candidates
+      .filter(c => c && c.original && !delSetRecalc.has(String(c.original.id)))
+      .map(c => {
+        if (!c.didChange) return c.original;
+        if (c.isPast && !includePastDates) return c.original;
+        changedIdSet.add(String(c.updated.id));
+        return { ...c.updated, _syncStatus: 'pending', _pendingType: 'full', _pendingAt: Date.now() };
+      });
 
-    safeSaveTickets(updatedTickets);
-    setTickets(updatedTickets);
-
-    // Fix: usaba la variable global `supabase`, que nunca se importa ni se declara
-    // en App.jsx (db.js la mantiene privada y solo la expone via getSupabaseClient()).
-    // Esto lanzaba un ReferenceError no controlado cada vez que se recalculaban
-    // tickets con cambios, impidiendo que los totales recalculados se subieran a la
-    // nube (quedaban solo en localStorage) y, en el caso de handleUpdateModulePrice
-    // (que no tiene try/catch), propagando el error sin control fuera de la función.
-    const supabaseClient = getSupabaseClient();
-    if (supabaseClient && changedTickets.length > 0) {
-      (async () => {
-        try {
-          const formatted = changedTickets.map(t => ({
-            id: t.id,
-            date: t.date,
-            furgo_id: t.furgoId,
-            furgo_label: t.furgoLabel,
-            route_name: t.routeName,
-            customer_name: t.customerName,
-            phone: t.phone,
-            address: t.address,
-            postcode: t.postcode,
-            notes: t.notes,
-            cod_amount: t.codAmount,
-            tasks: t.tasks,
-            total_price: t.totalPrice,
-            status: t.status,
-            failure_reason: t.failureReason || '',
-            lat: t.lat,
-            lng: t.lng,
-            completed_lat: t.completedLat,
-            completed_lng: t.completedLng,
-            route_order: t.routeOrder,
-            created_at: t.createdAt,
-            created_by: t.createdBy || 'admin'
-          }));
-          await supabaseClient.from('delivery_tickets').upsert(formatted);
-        } catch (e) {
-          console.error("Error saving updated tickets to Supabase:", e);
-        }
-      })();
+    setTickets(dedupeTicketsById(updatedTickets));
+    if (changedIdSet.size > 0) {
+      // Usar saveTickets (con isSaving++, deleted_ticket_ids y anti-regresión) en lugar de upsert crudo sin protección
+      saveTickets(updatedTickets).catch(e => {
+        console.error("Error saving updated tickets to Supabase:", e);
+      });
+    } else {
+      safeSaveTickets(updatedTickets);
     }
   };
 
@@ -8251,19 +8321,26 @@ function App() {
   };
 
   const handleSendSupport = async (ticketId, targetFurgoId) => {
-    const ticket = tickets.find(t => t.id === ticketId);
-    if (!ticket) return;
+    if (supportActionRef.current) return;
+    const preTicket = (getTickets() || []).find(t => t && String(t.id) === String(ticketId));
+    if (!preTicket) return;
 
     const targetUser = users.find(u => u.id === targetFurgoId);
     if (!targetUser) return;
 
-    const currentOwnerLabel = ticket.furgoLabel || users.find(u => u.id === ticket.furgoId)?.label || ticket.furgoId;
+    const currentOwnerLabel = preTicket.furgoLabel || users.find(u => u.id === preTicket.furgoId)?.label || preTicket.furgoId;
 
     if (!window.confirm(`¿Estás seguro de que deseas enviar esta parada a ${targetUser.label} en modo de auxilio/apoyo?`)) {
       return;
     }
 
+    supportActionRef.current = true;
     try {
+      // Leer la versión fresca del ticket tras window.confirm (evita pisar cambios ocurridos durante la confirmación)
+      const allCurrentTickets = getTickets() || [];
+      const ticket = allCurrentTickets.find(t => t && String(t.id) === String(ticketId));
+      if (!ticket) return;
+
       const parsed = parseTicketNotes(ticket.notes);
       const originalRoute = ticket.originalRouteLabel || parsed.originalRouteLabel || currentOwnerLabel;
       
@@ -8279,7 +8356,6 @@ function App() {
         ticket.serviceType || parsed.serviceType
       );
 
-      const allCurrentTickets = getTickets();
       const targetDayTickets = allCurrentTickets.filter(t => t && t.date === ticket.date && t.furgoId === targetUser.id);
 
       const updatedTicket = {
@@ -8306,6 +8382,8 @@ function App() {
     } catch (err) {
       console.error("Error transferring ticket support:", err);
       triggerAlert("Error al realizar la transferencia de apoyo", "error");
+    } finally {
+      supportActionRef.current = false;
     }
   };
 
@@ -8320,31 +8398,40 @@ function App() {
   };
 
   const handleBulkSendSupport = async (targetFurgoId) => {
+    if (supportActionRef.current) return;
     const targetUser = users.find(u => u.id === targetFurgoId);
     if (!targetUser || bulkSelectedTickets.size === 0) return;
 
-    const selectedIds = [...bulkSelectedTickets];
-    const validTickets = selectedIds
-      .map(id => tickets.find(t => t.id === id))
+    const selectedIds = [...bulkSelectedTickets].map(String);
+    const previewTickets = selectedIds
+      .map(id => (getTickets() || []).find(t => t && String(t.id) === id))
       .filter(t => t && (!t.status || t.status === 'pending' || t.status === 'transit'));
 
-    if (validTickets.length === 0) {
+    if (previewTickets.length === 0) {
       triggerAlert('Ninguna de las paradas seleccionadas es transferible (ya están completadas).', 'error');
       return;
     }
 
-    if (!window.confirm(`¿Transferir ${validTickets.length} parada(s) a ${targetUser.label} en modo de auxilio/apoyo?`)) {
+    if (!window.confirm(`¿Transferir ${previewTickets.length} parada(s) a ${targetUser.label} en modo de auxilio/apoyo?`)) {
       return;
     }
 
+    supportActionRef.current = true;
     try {
-      const allCurrentTickets = getTickets();
-      const targetDayTickets = allCurrentTickets.filter(t => t && t.date === validTickets[0]?.date && t.furgoId === targetUser.id);
-      let runningOrder = targetDayTickets.length;
+      const allCurrentTickets = getTickets() || [];
+      const validTickets = selectedIds
+        .map(id => allCurrentTickets.find(t => t && String(t.id) === id))
+        .filter(t => t && (!t.status || t.status === 'pending' || t.status === 'transit'));
+      if (validTickets.length === 0) return;
+
+      const runningOrderByDate = {};
       const updatedById = new Map();
 
       for (const ticket of validTickets) {
-        runningOrder += 1;
+        if (runningOrderByDate[ticket.date] === undefined) {
+          runningOrderByDate[ticket.date] = allCurrentTickets.filter(t => t && t.date === ticket.date && t.furgoId === targetUser.id).length;
+        }
+        runningOrderByDate[ticket.date] += 1;
         const parsed = parseTicketNotes(ticket.notes);
         const currentOwnerLabel = ticket.furgoLabel || users.find(u => u.id === ticket.furgoId)?.label || ticket.furgoId;
         const originalRoute = ticket.originalRouteLabel || parsed.originalRouteLabel || currentOwnerLabel;
@@ -8366,8 +8453,9 @@ function App() {
           originalRouteLabel: originalRoute,
           routeName: `Ruta ${targetUser.label} (${ticket.date})`,
           notes: updatedNotes,
-          routeOrder: runningOrder,
+          routeOrder: runningOrderByDate[ticket.date],
           _syncStatus: 'pending',
+          _pendingType: 'full',
           _pendingAt: Date.now()
         });
       }
@@ -8394,6 +8482,8 @@ function App() {
     } catch (err) {
       console.error("Error bulk transferring tickets:", err);
       triggerAlert("Error al realizar la transferencia masiva de apoyo", "error");
+    } finally {
+      supportActionRef.current = false;
     }
   };
 
@@ -10164,6 +10254,8 @@ function App() {
                       onChange={(e) => {
                         if (editingTicketId) {
                           setEditingFurgoId(e.target.value);
+                          const newFurgoObj = users.find(u => u && u.id === e.target.value);
+                          setTicketRoute(newFurgoObj ? newFurgoObj.label : e.target.value);
                         } else {
                           setTicketRoute(e.target.value);
                         }

@@ -320,6 +320,11 @@ function scheduleSyncFromCloud(changedTable) {
 export let isSaving = 0;
 let pendingSyncAfterSave = false;
 let pendingSyncAfterSaveIncludeTickets = false;
+let localWriteGeneration = 0;
+
+function bumpLocalWriteGeneration() {
+  localWriteGeneration++;
+}
 
 function releaseSavingLock() {
   isSaving = Math.max(0, isSaving - 1);
@@ -343,6 +348,181 @@ export function setIsSaving(val) {
 // para impedir que un syncFromCloud que empezó antes del clic pise el nuevo estado con una copia vieja.
 const recentStatusLocks = new Map();
 const RECENT_STATUS_LOCK_MS = 20000;
+
+// Escudo temporal de 45s para paradas recién creadas en este dispositivo:
+// impide que un syncFromCloud en vuelo (snapshot anterior a la creación) haga desaparecer
+// la parada de la pantalla y provoque que el usuario la cree de nuevo (duplicado).
+const recentCreatedTickets = new Map();
+const RECENT_CREATED_LOCK_MS = 45000;
+
+function registerRecentCreatedTicket(ticket) {
+  if (!ticket || !ticket.id) return;
+  recentCreatedTickets.set(String(ticket.id), {
+    ticket: { ...ticket },
+    createdLockAt: Date.now()
+  });
+}
+
+function getActiveRecentCreatedTickets(deletedSet) {
+  const now = Date.now();
+  const active = [];
+  recentCreatedTickets.forEach((entry, id) => {
+    if (!entry || (now - entry.createdLockAt) > RECENT_CREATED_LOCK_MS) {
+      recentCreatedTickets.delete(id);
+      return;
+    }
+    if (deletedSet && deletedSet.has(String(id))) {
+      recentCreatedTickets.delete(id);
+      return;
+    }
+    if (entry.ticket) active.push(entry.ticket);
+  });
+  return active;
+}
+
+// Normalización fuerte de direcciones y nombres para detectar duplicados reales aunque
+// varíen acentos, comas, tipo de vía ("C/" vs "Carrer"), código postal o ciudad al final.
+const DUP_STOP_WORDS = new Set([
+  'carrer', 'calle', 'c', 'cl', 'avinguda', 'avenida', 'av', 'avda', 'passatge', 'pasaje',
+  'pg', 'passeig', 'paseo', 'placa', 'plaza', 'pl', 'ronda', 'rda', 'carretera', 'ctra',
+  'via', 'cami', 'camino', 'travessera', 'travesia', 'rambla', 'rbla', 'urb', 'urbanitzacio',
+  'de', 'del', 'd', 'la', 'el', 'els', 'les', 'l', 'en', 'i', 'y', 'a'
+]);
+
+export function normalizeAddressForDup(addr) {
+  if (!addr) return '';
+  const cleaned = String(addr)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\b\d{5}\b/g, ' ') // quitar códigos postales de 5 dígitos
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const tokens = cleaned.split(' ').filter(tok => tok && !DUP_STOP_WORDS.has(tok));
+  return tokens.join(' ');
+}
+
+export function areAddressesEquivalentForDup(addrA, addrB) {
+  const na = normalizeAddressForDup(addrA);
+  const nb = normalizeAddressForDup(addrB);
+  if (!na || !nb || na.length < 4 || nb.length < 4) return false;
+  if (na === nb) return true;
+  // Ej: "marimon 4" vs "marimon 4 barcelona" (misma calle y número exacto, una incluye localidad)
+  if (na.startsWith(nb + ' ') || nb.startsWith(na + ' ')) {
+    const shorter = na.length <= nb.length ? na : nb;
+    if (/\d/.test(shorter) && shorter.split(' ').length >= 2) return true;
+  }
+  return false;
+}
+
+export function normalizeNameForDup(name) {
+  if (!name) return '';
+  return String(name)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function areNamesSimilarForDup(nameA, nameB) {
+  const na = normalizeNameForDup(nameA);
+  const nb = normalizeNameForDup(nameB);
+  if (!na || !nb || na.length < 3 || nb.length < 3) return false;
+  if (na === nb) return true;
+  // Ej: "marisa fernandez" vs "marisa fernandez pazos"
+  if ((na.startsWith(nb + ' ') || nb.startsWith(na + ' ')) && Math.min(na.length, nb.length) >= 6) {
+    return true;
+  }
+  return false;
+}
+
+export function dedupeTicketsById(list) {
+  if (!Array.isArray(list)) return [];
+  const byId = new Map();
+  const statusRank = (s) => (s === 'success' || s === 'failed') ? 3 : (s === 'transit' ? 2 : 1);
+  for (const t of list) {
+    if (!t || t.id === undefined || t.id === null) continue;
+    const strId = String(t.id);
+    const prev = byId.get(strId);
+    if (!prev) {
+      byId.set(strId, { ...t, id: strId });
+      continue;
+    }
+    const prevRank = statusRank(prev.status);
+    const nextRank = statusRank(t.status);
+    if (nextRank > prevRank) {
+      byId.set(strId, { ...prev, ...t, id: strId });
+    } else if (prevRank > nextRank && !t._explicitReopen) {
+      byId.set(strId, { ...t, ...prev, id: strId });
+    } else if (t._syncStatus === 'pending' && prev._syncStatus !== 'pending') {
+      byId.set(strId, { ...prev, ...t, id: strId });
+    } else {
+      byId.set(strId, { ...prev, ...t, id: strId });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+// Consulta local + Supabase (en tiempo real para ese día en TODAS las furgonetas) para avisar antes de crear duplicados
+export async function findDuplicateTicketRemote(date, address, customerName, excludeId = null) {
+  const targetDate = date || getLocalDateISO();
+  const delSet = getDeletedTicketIdsSet();
+  const excl = excludeId ? String(excludeId) : null;
+
+  const isMatch = (t) => {
+    if (!t || !t.id || delSet.has(String(t.id))) return false;
+    if (excl && String(t.id) === excl) return false;
+    if (t.date !== targetDate) return false;
+    const addrMatch = areAddressesEquivalentForDup(t.address, address);
+    const nameMatch = areNamesSimilarForDup(t.customerName, customerName);
+    // Coincide si la dirección (calle+número) es equivalente, o si el nombre completo coincide y comparten palabra de calle
+    if (addrMatch) return true;
+    if (nameMatch && normalizeNameForDup(customerName).split(' ').length >= 2) {
+      const aTokens = normalizeAddressForDup(address).split(' ').filter(w => w.length >= 4);
+      const bNorm = normalizeAddressForDup(t.address);
+      if (aTokens.length > 0 && aTokens.some(w => bNorm.includes(w))) return true;
+    }
+    return false;
+  };
+
+  // 1. Revisar primero en local (todas las rutas cargadas en memoria/localStorage)
+  const localAll = getTickets() || [];
+  const localMatch = localAll.find(isMatch);
+  if (localMatch) return localMatch;
+
+  // 2. Comprobar en vivo en Supabase (solo ese día, timeout corto de 3.5s para no frenar nunca el flujo)
+  if (supabase) {
+    try {
+      const queryPromise = supabase
+        .from('delivery_tickets')
+        .select('id, date, furgo_id, furgo_label, route_name, customer_name, address, status, created_at')
+        .eq('date', targetDate);
+      const timeoutPromise = new Promise(resolve => setTimeout(() => resolve({ data: null, error: 'timeout' }), 3500));
+      const res = await Promise.race([queryPromise, timeoutPromise]);
+      if (res && Array.isArray(res.data)) {
+        const mapped = res.data.map(r => ({
+          id: String(r.id),
+          date: r.date,
+          furgoId: r.furgo_id,
+          furgoLabel: r.furgo_label,
+          routeName: r.route_name,
+          customerName: r.customer_name,
+          address: r.address,
+          status: r.status,
+          createdAt: r.created_at
+        }));
+        const cloudMatch = mapped.find(isMatch);
+        if (cloudMatch) return cloudMatch;
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
 
 function registerRecentStatusLock(ticketId, fields) {
   if (!ticketId) return;
@@ -413,7 +593,7 @@ export function getLocalDateISO(dateInput = new Date()) {
   return `${y}-${m}-${day}`;
 }
 
-const MAX_DELETED_TICKET_TOMBSTONES = 800;
+const MAX_DELETED_TICKET_TOMBSTONES = 2500;
 
 export function getDeletedTicketIdsList() {
   try {
@@ -434,6 +614,8 @@ export async function registerDeletedTicketIds(idsToAdd, pushToCloud = true) {
 
   cleanNew.forEach(delId => {
     inMemoryHistoricalTickets.delete(delId);
+    recentCreatedTickets.delete(delId);
+    recentStatusLocks.delete(delId);
   });
 
   const currentList = getDeletedTicketIdsList();
@@ -937,6 +1119,10 @@ export function setupRealtimeChannel() {
         if (payload.table === 'delivery_tickets') {
           if (payload.eventType === 'DELETE' && payload.old && payload.old.id !== undefined) {
             const delId = String(payload.old.id);
+            recentCreatedTickets.delete(delId);
+            recentStatusLocks.delete(delId);
+            // Registrar inmediatamente en el escudo local de borrados para que ningún UPDATE rezagado ni saveTickets lo resucite
+            registerDeletedTicketIds([delId], false).catch(() => {});
             inMemoryHistoricalTickets.delete(delId);
             inMemoryHistoricalTickets.delete(payload.old.id);
             try {
@@ -998,7 +1184,11 @@ export function setupRealtimeChannel() {
                 const idx = allTickets.findIndex(t => t && String(t.id) === strId);
                 if (idx !== -1) {
                   const prev = allTickets[idx];
-                  // Conservar orden local solo si estaba pendiente exclusivamente un cambio de orden
+                  // Si este dispositivo está guardando en este instante y el ticket tiene _syncStatus:'pending',
+                  // NO limpiar su marca ni pisar su edición en vuelo.
+                  if (isSaving > 0 && prev._syncStatus === 'pending') {
+                    return;
+                  }
                   const nextOrder = (prev._syncStatus === 'pending' && prev._pendingType === 'order')
                     ? prev.routeOrder
                     : mappedTicket.routeOrder;
@@ -1016,7 +1206,7 @@ export function setupRealtimeChannel() {
                 } else {
                   allTickets.push(mappedTicket);
                 }
-                safeSaveTickets(allTickets);
+                safeSaveTickets(dedupeTicketsById(allTickets));
                 notifySync();
                 return;
               }
@@ -1168,10 +1358,12 @@ export async function initializeSupabaseTables() {
       }
     }
 
-    // 3. Check if tickets are empty, seed from local
-    const { data: cloudTickets } = await supabase.from('delivery_tickets').select('id');
-    if (!cloudTickets || cloudTickets.length === 0) {
-      const localTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
+    // 3. Check if tickets are empty, seed from local (NUNCA si falló el select o contiene borrados)
+    const { data: cloudTickets, error: cloudTicketsErr } = await supabase.from('delivery_tickets').select('id').limit(1);
+    if (!cloudTicketsErr && Array.isArray(cloudTickets) && cloudTickets.length === 0) {
+      const delSetInit = getDeletedTicketIdsSet();
+      const localTickets = dedupeTicketsById(JSON.parse(localStorage.getItem('delivery_tickets')) || [])
+        .filter(t => t && !delSetInit.has(String(t.id)));
       if (localTickets.length > 0) {
         const formatted = localTickets.map(t => ({
           id: t.id,
@@ -1309,9 +1501,10 @@ export function normalizeAndDeduplicateShifts(shiftsArray) {
 
 let isCloudSyncRunning = false;
 let cloudSyncStartedAt = 0;
+let activeSyncToken = 0;
 let pendingCloudSyncAgain = false;
 let pendingCloudSyncIncludeTickets = false;
-const CLOUD_SYNC_MAX_LOCK_MS = 20000;
+const CLOUD_SYNC_MAX_LOCK_MS = 45000;
 
 let isShiftsQuickSyncing = false;
 let shiftsQuickSyncStartedAt = 0;
@@ -1528,7 +1721,7 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
     return;
   }
   if (isCloudSyncRunning && (Date.now() - cloudSyncStartedAt) > CLOUD_SYNC_MAX_LOCK_MS) {
-    console.warn('[syncFromCloud] Desbloqueando isCloudSyncRunning tras superar tiempo límite de seguridad (20s)');
+    console.warn('[syncFromCloud] Desbloqueando isCloudSyncRunning tras superar tiempo límite de seguridad (45s)');
     isCloudSyncRunning = false;
   }
   if (isCloudSyncRunning) {
@@ -1538,6 +1731,7 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
   }
   isCloudSyncRunning = true;
   cloudSyncStartedAt = Date.now();
+  const mySyncToken = ++activeSyncToken;
   try {
     // 0. Pull settings FIRST para conocer inmediatamente la lista global de paradas eliminadas
     // (deleted_ticket_ids) antes de empujar ningún cambio pendiente local a la nube.
@@ -1579,163 +1773,194 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
     // 0b. Empujar a Supabase cualquier ticket o turno pendiente local (_syncStatus === 'pending')
     // que haya quedado en cola, EXCLUYENDO estrictamente cualquier ID eliminado y respetando la
     // regla anti-regresión: un dispositivo con caché vieja NUNCA puede bajar una parada que ya
-    // esté en 'success' o 'failed' en la nube a 'pending' ni 'transit' (salvo reapertura explícita).
-    try {
-      const delSetForPrePush = getDeletedTicketIdsSet();
-      const allLocalBeforePush = getTickets();
-      const localPendingTickets = allLocalBeforePush.filter(
-        t => t && t._syncStatus === 'pending' && !delSetForPrePush.has(String(t.id))
-      );
-      if (localPendingTickets.length > 0) {
-        const orderOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'order');
-        const routeNameOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'route_name');
-        const gpsOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'gps');
-        const fullOrStatusTickets = localPendingTickets.filter(
-          t => t._pendingType !== 'order' && t._pendingType !== 'route_name' && t._pendingType !== 'gps'
+    // esté en 'success' o 'failed' en la nube a 'pending' ni 'transit' (salvo reapertura explícita),
+    // y NUNCA resucitará una parada borrada en la nube por un cambio de estado offline.
+    if (!errSettings && mySyncToken === activeSyncToken) {
+      isSaving++;
+      try {
+        const delSetForPrePush = getDeletedTicketIdsSet();
+        const allLocalBeforePush = dedupeTicketsById(getTickets());
+        const localPendingTickets = allLocalBeforePush.filter(
+          t => t && t._syncStatus === 'pending' && !delSetForPrePush.has(String(t.id))
         );
-
-        const successfullyPushedIds = new Set();
-
-        // Subir cambios parciales de orden sin tocar jamás status ni notes
-        if (orderOnlyTickets.length > 0) {
-          const orderRes = await Promise.all(
-            orderOnlyTickets.map(t =>
-              supabase.from('delivery_tickets').update({ route_order: t.routeOrder }).eq('id', String(t.id))
-            )
+        if (localPendingTickets.length > 0) {
+          const orderOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'order');
+          const routeNameOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'route_name');
+          const gpsOnlyTickets = localPendingTickets.filter(t => t._pendingType === 'gps');
+          const fullOrStatusTickets = localPendingTickets.filter(
+            t => t._pendingType !== 'order' && t._pendingType !== 'route_name' && t._pendingType !== 'gps'
           );
-          orderOnlyTickets.forEach((t, idx) => {
-            if (!orderRes[idx]?.error) successfullyPushedIds.add(String(t.id));
-          });
-        }
 
-        // Subir cambios parciales de nombre de ruta sin tocar status
-        if (routeNameOnlyTickets.length > 0) {
-          const rnRes = await Promise.all(
-            routeNameOnlyTickets.map(t =>
-              supabase.from('delivery_tickets').update({ route_name: t.routeName }).eq('id', String(t.id))
-            )
-          );
-          routeNameOnlyTickets.forEach((t, idx) => {
-            if (!rnRes[idx]?.error) successfullyPushedIds.add(String(t.id));
-          });
-        }
+          const successfullyPushedIds = new Set();
+          const discardedDeletedIds = new Set();
 
-        // Subir cambios parciales de coordenadas GPS de entrega sin tocar status
-        if (gpsOnlyTickets.length > 0) {
-          const gpsRes = await Promise.all(
-            gpsOnlyTickets.map(t =>
-              supabase.from('delivery_tickets').update({
-                completed_lat: t.completedLat ?? null,
-                completed_lng: t.completedLng ?? null
-              }).eq('id', String(t.id))
-            )
-          );
-          gpsOnlyTickets.forEach((t, idx) => {
-            if (!gpsRes[idx]?.error) successfullyPushedIds.add(String(t.id));
-          });
-        }
+          // Subir cambios parciales de orden sin tocar jamás status ni notes
+          if (orderOnlyTickets.length > 0) {
+            const orderRes = await Promise.all(
+              orderOnlyTickets.map(t =>
+                supabase.from('delivery_tickets').update({ route_order: t.routeOrder }).eq('id', String(t.id))
+              )
+            );
+            orderOnlyTickets.forEach((t, idx) => {
+              if (!orderRes[idx]?.error) successfullyPushedIds.add(String(t.id));
+            });
+          }
 
-        if (fullOrStatusTickets.length > 0) {
-          // Consultar estado actual en Supabase de estos IDs para no degradar 'success'/'failed'
-          const checkIds = fullOrStatusTickets.map(t => String(t.id));
-          const cloudStateById = new Map();
-          try {
-            const { data: existingRows } = await supabase
-              .from('delivery_tickets')
-              .select('id, status, notes, failure_reason, completed_lat, completed_lng, furgo_id, furgo_label, route_name')
-              .in('id', checkIds);
-            if (Array.isArray(existingRows)) {
-              existingRows.forEach(r => { if (r && r.id !== undefined) cloudStateById.set(String(r.id), r); });
-            }
-          } catch (_) {}
+          // Subir cambios parciales de nombre de ruta sin tocar status
+          if (routeNameOnlyTickets.length > 0) {
+            const rnRes = await Promise.all(
+              routeNameOnlyTickets.map(t =>
+                supabase.from('delivery_tickets').update({ route_name: t.routeName }).eq('id', String(t.id))
+              )
+            );
+            routeNameOnlyTickets.forEach((t, idx) => {
+              if (!rnRes[idx]?.error) successfullyPushedIds.add(String(t.id));
+            });
+          }
 
-          const statusOnlyList = fullOrStatusTickets.filter(t => t._pendingType === 'status' && cloudStateById.has(String(t.id)));
-          const upsertList = fullOrStatusTickets.filter(t => !(t._pendingType === 'status' && cloudStateById.has(String(t.id))));
+          // Subir cambios parciales de coordenadas GPS de entrega sin tocar status
+          if (gpsOnlyTickets.length > 0) {
+            const gpsRes = await Promise.all(
+              gpsOnlyTickets.map(t =>
+                supabase.from('delivery_tickets').update({
+                  completed_lat: t.completedLat ?? null,
+                  completed_lng: t.completedLng ?? null
+                }).eq('id', String(t.id))
+              )
+            );
+            gpsOnlyTickets.forEach((t, idx) => {
+              if (!gpsRes[idx]?.error) successfullyPushedIds.add(String(t.id));
+            });
+          }
 
-          if (statusOnlyList.length > 0) {
-            for (const t of statusOnlyList) {
-              const cloudRow = cloudStateById.get(String(t.id));
-              const cloudFinal = cloudRow && (cloudRow.status === 'success' || cloudRow.status === 'failed');
-              const localNonFinal = !t.status || t.status === 'pending' || t.status === 'transit';
-              if (cloudFinal && localNonFinal && !t._explicitReopen) {
-                // La nube ya tiene la parada completada; descartamos la degradación vieja
-                successfullyPushedIds.add(String(t.id));
-                continue;
-              }
-              const { error: stErr } = await supabase
+          if (fullOrStatusTickets.length > 0) {
+            // Consultar estado actual en Supabase de estos IDs para no degradar 'success'/'failed' ni resucitar borrados
+            const checkIds = Array.from(new Set(fullOrStatusTickets.map(t => String(t.id))));
+            const cloudStateById = new Map();
+            let checkSucceeded = false;
+            try {
+              const { data: existingRows, error: checkErr } = await supabase
                 .from('delivery_tickets')
-                .update({
-                  status: t.status,
-                  failure_reason: t.failureReason || '',
-                  notes: t.notes || '',
-                  completed_lat: t.completedLat ?? cloudRow?.completed_lat ?? null,
-                  completed_lng: t.completedLng ?? cloudRow?.completed_lng ?? null,
-                  furgo_id: t.furgoId,
-                  furgo_label: t.furgoLabel,
-                  route_name: t.routeName
-                })
-                .eq('id', String(t.id));
-              if (!stErr) successfullyPushedIds.add(String(t.id));
-            }
-          }
-
-          if (upsertList.length > 0) {
-            const formattedPending = upsertList.map(t => {
-              const cloudRow = cloudStateById.get(String(t.id));
-              const cloudFinal = cloudRow && (cloudRow.status === 'success' || cloudRow.status === 'failed');
-              const localNonFinal = !t.status || t.status === 'pending' || t.status === 'transit';
-              const preserveCloudCompletion = Boolean(cloudFinal && localNonFinal && !t._explicitReopen);
-              return {
-                id: t.id,
-                date: t.date,
-                furgo_id: preserveCloudCompletion ? (cloudRow.furgo_id || t.furgoId) : t.furgoId,
-                furgo_label: preserveCloudCompletion ? (cloudRow.furgo_label || t.furgoLabel) : t.furgoLabel,
-                route_name: preserveCloudCompletion ? (cloudRow.route_name || t.routeName) : t.routeName,
-                customer_name: t.customerName,
-                phone: t.phone,
-                address: t.address,
-                postcode: t.postcode,
-                notes: preserveCloudCompletion ? (cloudRow.notes || t.notes) : t.notes,
-                cod_amount: t.codAmount,
-                tasks: Array.isArray(t.tasks) ? t.tasks : [],
-                total_price: t.totalPrice,
-                status: preserveCloudCompletion ? cloudRow.status : t.status,
-                failure_reason: preserveCloudCompletion ? (cloudRow.failure_reason || '') : (t.failureReason || ''),
-                lat: t.lat,
-                lng: t.lng,
-                completed_lat: preserveCloudCompletion ? (cloudRow.completed_lat ?? t.completedLat) : t.completedLat,
-                completed_lng: preserveCloudCompletion ? (cloudRow.completed_lng ?? t.completedLng) : t.completedLng,
-                route_order: t.routeOrder,
-                created_at: t.createdAt,
-                created_by: t.createdBy || 'admin',
-                dormity_route_type: t.dormityRouteType || null,
-                dormity_serv_dia_option: t.dormityServDiaOption || null
-              };
-            });
-            const { error: pushTicketsErr } = await supabase.from('delivery_tickets').upsert(formattedPending);
-            if (!pushTicketsErr) {
-              upsertList.forEach(t => successfullyPushedIds.add(String(t.id)));
-            }
-          }
-        }
-
-        if (successfullyPushedIds.size > 0) {
-          const currentAll = getTickets();
-          const cleanedLocal = currentAll
-            .filter(t => t && !delSetForPrePush.has(String(t.id)))
-            .map(t => {
-              if (t && t._syncStatus === 'pending' && successfullyPushedIds.has(String(t.id))) {
-                const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
-                return rest;
+                .select('id, status, notes, failure_reason, completed_lat, completed_lng, furgo_id, furgo_label, route_name')
+                .in('id', checkIds);
+              if (!checkErr && Array.isArray(existingRows)) {
+                checkSucceeded = true;
+                existingRows.forEach(r => { if (r && r.id !== undefined) cloudStateById.set(String(r.id), r); });
               }
-              return t;
-            });
-          safeSaveTickets(cleanedLocal);
-          broadcastRealtimeEvent('tickets_updated', { count: successfullyPushedIds.size, timestamp: Date.now() });
+            } catch (_) {}
+
+            // FIX CRÍTICO v330: un ticket con _pendingType === 'status' JAMÁS cae en upsertList.
+            // Si su fila ya fue eliminada en Supabase, se descarta en lugar de resucitarla.
+            const statusOnlyList = fullOrStatusTickets.filter(t => t._pendingType === 'status');
+            const upsertList = dedupeTicketsById(fullOrStatusTickets.filter(t => t._pendingType !== 'status'));
+
+            if (statusOnlyList.length > 0 && checkSucceeded) {
+              for (const t of statusOnlyList) {
+                const cloudRow = cloudStateById.get(String(t.id));
+                if (!cloudRow) {
+                  // La parada fue borrada en Supabase: descartamos el estado pendiente para no resucitarla jamás
+                  discardedDeletedIds.add(String(t.id));
+                  successfullyPushedIds.add(String(t.id));
+                  continue;
+                }
+                const cloudFinal = cloudRow.status === 'success' || cloudRow.status === 'failed';
+                const localNonFinal = !t.status || t.status === 'pending' || t.status === 'transit';
+                if (cloudFinal && localNonFinal && !t._explicitReopen) {
+                  successfullyPushedIds.add(String(t.id));
+                  continue;
+                }
+                const { error: stErr } = await supabase
+                  .from('delivery_tickets')
+                  .update({
+                    status: t.status,
+                    failure_reason: t.failureReason || '',
+                    notes: t.notes || '',
+                    completed_lat: t.completedLat ?? cloudRow?.completed_lat ?? null,
+                    completed_lng: t.completedLng ?? cloudRow?.completed_lng ?? null,
+                    furgo_id: t.furgoId,
+                    furgo_label: t.furgoLabel,
+                    route_name: t.routeName
+                  })
+                  .eq('id', String(t.id));
+                if (!stErr) successfullyPushedIds.add(String(t.id));
+              }
+            }
+
+            if (upsertList.length > 0) {
+              const nowPrePush = Date.now();
+              // Solo subir con upsert si ya existe en la nube O si fue creado hace < 30 min (evita resucitar viejos borrados)
+              const safeUpsertList = upsertList.filter(t => {
+                if (cloudStateById.has(String(t.id))) return true;
+                const createdMs = t.createdAt ? new Date(t.createdAt).getTime() : 0;
+                const isRecent = !createdMs || (nowPrePush - createdMs) < 30 * 60 * 1000;
+                if (!isRecent && checkSucceeded) {
+                  discardedDeletedIds.add(String(t.id));
+                  successfullyPushedIds.add(String(t.id));
+                  return false;
+                }
+                return true;
+              });
+              if (safeUpsertList.length > 0) {
+                const formattedPending = safeUpsertList.map(t => {
+                  const cloudRow = cloudStateById.get(String(t.id));
+                  const cloudFinal = cloudRow && (cloudRow.status === 'success' || cloudRow.status === 'failed');
+                  const localNonFinal = !t.status || t.status === 'pending' || t.status === 'transit';
+                  const preserveCloudCompletion = Boolean(cloudFinal && localNonFinal && !t._explicitReopen);
+                  return {
+                    id: String(t.id),
+                    date: t.date,
+                    furgo_id: preserveCloudCompletion ? (cloudRow.furgo_id || t.furgoId) : t.furgoId,
+                    furgo_label: preserveCloudCompletion ? (cloudRow.furgo_label || t.furgoLabel) : t.furgoLabel,
+                    route_name: preserveCloudCompletion ? (cloudRow.route_name || t.routeName) : t.routeName,
+                    customer_name: t.customerName,
+                    phone: t.phone,
+                    address: t.address,
+                    postcode: t.postcode,
+                    notes: preserveCloudCompletion ? (cloudRow.notes || t.notes) : t.notes,
+                    cod_amount: t.codAmount,
+                    tasks: Array.isArray(t.tasks) ? t.tasks : [],
+                    total_price: t.totalPrice,
+                    status: preserveCloudCompletion ? cloudRow.status : t.status,
+                    failure_reason: preserveCloudCompletion ? (cloudRow.failure_reason || '') : (t.failureReason || ''),
+                    lat: t.lat,
+                    lng: t.lng,
+                    completed_lat: preserveCloudCompletion ? (cloudRow.completed_lat ?? t.completedLat) : t.completedLat,
+                    completed_lng: preserveCloudCompletion ? (cloudRow.completed_lng ?? t.completedLng) : t.completedLng,
+                    route_order: t.routeOrder,
+                    created_at: t.createdAt,
+                    created_by: t.createdBy || 'admin',
+                    dormity_route_type: t.dormityRouteType || null,
+                    dormity_serv_dia_option: t.dormityServDiaOption || null
+                  };
+                });
+                const { error: pushTicketsErr } = await supabase.from('delivery_tickets').upsert(formattedPending);
+                if (!pushTicketsErr) {
+                  safeUpsertList.forEach(t => successfullyPushedIds.add(String(t.id)));
+                }
+              }
+            }
+          }
+
+          if (successfullyPushedIds.size > 0) {
+            const currentAll = getTickets();
+            const cleanedLocal = currentAll
+              .filter(t => t && !delSetForPrePush.has(String(t.id)) && !discardedDeletedIds.has(String(t.id)))
+              .map(t => {
+                if (t && t._syncStatus === 'pending' && successfullyPushedIds.has(String(t.id))) {
+                  const { _syncStatus, _pendingAt, _pendingType, _explicitReopen, ...rest } = t;
+                  return rest;
+                }
+                return t;
+              });
+            safeSaveTickets(cleanedLocal);
+            broadcastRealtimeEvent('tickets_updated', { count: successfullyPushedIds.size, timestamp: Date.now() });
+          }
         }
+      } catch (pushTErr) {
+        console.warn("Aviso al reintentar subida de tickets pendientes:", pushTErr);
+      } finally {
+        isSaving = Math.max(0, isSaving - 1);
       }
-    } catch (pushTErr) {
-      console.warn("Aviso al reintentar subida de tickets pendientes:", pushTErr);
     }
 
     try {
@@ -1948,6 +2173,7 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
     // todas las filas, ordenando por id para que la paginación sea estable.
     let tickets = [];
     let errTickets = null;
+    const pullStartGen = localWriteGeneration;
     {
       const pageSize = 1000;
       let from = 0;
@@ -1974,8 +2200,9 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
         from += pageSize;
       }
     }
+    if (mySyncToken !== activeSyncToken) return;
     if (tickets && !errTickets) {
-      const cloudTickets = tickets.map(t => {
+      const cloudTickets = dedupeTicketsById(tickets.map(t => {
         const parsedN = t.notes ? parseTicketNotes(t.notes) : {};
         return {
           id: String(t.id),
@@ -2008,7 +2235,7 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
           createdAt: t.created_at,
           createdBy: t.created_by || 'admin'
         };
-      });
+      }));
 
       // Offline-First reconciliation: merge cloud tickets with pending local tickets (localStorage + RAM)
       let localCurrent = getTickets();
@@ -2142,6 +2369,26 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
         }
       });
 
+      // Blindaje anti-desaparición (stale-read overwrite): si una parada se creó en este dispositivo
+      // en los últimos 45s (o mientras esta descarga estaba en vuelo), JAMÁS puede ser borrada por un
+      // snapshot anterior de Supabase (causa directa de recreación duplicada por el usuario).
+      const activeRecentCreated = getActiveRecentCreatedTickets(deletedStrSet);
+      activeRecentCreated.forEach(rcT => {
+        const strId = String(rcT.id);
+        if (deletedStrSet.has(strId)) return;
+        const alreadyIdx = mergedTickets.findIndex(t => String(t.id) === strId);
+        if (alreadyIdx === -1) {
+          const freshLocal = localById[strId] || rcT;
+          mergedTickets.push(freshLocal);
+        }
+      });
+
+      // Si hubo escrituras locales mientras esta descarga estaba en vuelo, encolar otro sync suave
+      if (localWriteGeneration !== pullStartGen) {
+        pendingCloudSyncAgain = true;
+        pendingCloudSyncIncludeTickets = true;
+      }
+
       const historicalLocal = localCurrent.filter(t => t && t.date && t.date < syncCutoffDate && !deletedStrSet.has(String(t.id)));
       historicalLocal.forEach(histT => {
         const existingIndex = mergedTickets.findIndex(t => String(t.id) === String(histT.id));
@@ -2150,16 +2397,20 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
         }
       });
 
+      const dedupedMerged = dedupeTicketsById(mergedTickets);
+
       // Purgar de la memoria RAM (inMemoryHistoricalTickets) cualquier ticket del periodo activo
       // (>= syncCutoffDate) que ya no exista en Supabase (ej. eliminado o movido desde otro dispositivo).
-      const mergedIdsSet = new Set(mergedTickets.map(t => String(t.id)));
+      const mergedIdsSet = new Set(dedupedMerged.map(t => String(t.id)));
       inMemoryHistoricalTickets.forEach((memT, memId) => {
         if (!memT || !memT.date || (memT.date >= syncCutoffDate && !mergedIdsSet.has(String(memId)))) {
           inMemoryHistoricalTickets.delete(memId);
         }
       });
 
-      safeSaveTickets(mergedTickets);
+      if (mySyncToken === activeSyncToken) {
+        safeSaveTickets(dedupedMerged);
+      }
     }
     }
 
@@ -2682,7 +2933,9 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
   } catch (e) {
     console.error("Error pulling database from Supabase:", e);
   } finally {
-    isCloudSyncRunning = false;
+    if (mySyncToken === activeSyncToken) {
+      isCloudSyncRunning = false;
+    }
     if (pendingCloudSyncAgain) {
       const nextInclude = pendingCloudSyncIncludeTickets;
       pendingCloudSyncAgain = false;
@@ -3423,6 +3676,7 @@ export function getInMemoryHistoricalTickets() {
 export function clearInMemoryHistoricalTickets() {
   inMemoryHistoricalTickets.clear();
   recentStatusLocks.clear();
+  recentCreatedTickets.clear();
 }
 
 export function safeSaveTickets(tickets) {
@@ -3432,36 +3686,35 @@ export function safeSaveTickets(tickets) {
   try {
     deletedIds = JSON.parse(localStorage.getItem('delivery_deleted_tickets')) || [];
   } catch (e) {}
-  const deletedStrIds = deletedIds.map(String);
+  const deletedStrSet = new Set(deletedIds.map(String));
 
-  // Sincronizar memoria RAM con la colección de tickets
-  tickets.forEach(t => {
-    if (t && t.id !== undefined && t.id !== null) {
-      const strId = String(t.id);
-      if (deletedStrIds.includes(strId)) {
-        inMemoryHistoricalTickets.delete(strId);
-        inMemoryHistoricalTickets.delete(t.id);
-      } else {
-        inMemoryHistoricalTickets.set(strId, t);
-      }
-    }
+  // Deduplicar siempre por String(id) y excluir borrados antes de persistir
+  const cleanDeduped = dedupeTicketsById(tickets).filter(t => t && !deletedStrSet.has(String(t.id)));
+
+  // Sincronizar memoria RAM con la colección de tickets deduplicada
+  cleanDeduped.forEach(t => {
+    const strId = String(t.id);
+    inMemoryHistoricalTickets.set(strId, t);
+  });
+  deletedStrSet.forEach(delId => {
+    inMemoryHistoricalTickets.delete(delId);
   });
 
   try {
-    localStorage.setItem('delivery_tickets', JSON.stringify(tickets));
+    localStorage.setItem('delivery_tickets', JSON.stringify(cleanDeduped));
     return true;
   } catch (err) {
     console.warn("QuotaExceededError in localStorage while saving delivery_tickets. Trimming local storage cache...", err);
     const cutoff45 = new Date(Date.now() - 45 * 24 * 3600 * 1000).toISOString().split('T')[0];
-    const trimmed = tickets.filter(t => t && (t._syncStatus === 'pending' || (t.date && t.date >= cutoff45)));
+    const trimmed = cleanDeduped.filter(t => t && (t._syncStatus === 'pending' || (t.date && t.date >= cutoff45)));
     try {
       localStorage.setItem('delivery_tickets', JSON.stringify(trimmed));
-      console.log(`Trimmed local tickets cache from ${tickets.length} to ${trimmed.length} items (full historical remains in memory: ${inMemoryHistoricalTickets.size} items)`);
+      console.log(`Trimmed local tickets cache from ${cleanDeduped.length} to ${trimmed.length} items (full historical remains in memory: ${inMemoryHistoricalTickets.size} items)`);
       return true;
     } catch (err2) {
       console.warn("Second attempt failed, emergency trimming to last 30 days...", err2);
       const cutoff30 = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().split('T')[0];
-      const emergencyTrim = tickets.filter(t => t && (t._syncStatus === 'pending' || (t.date && t.date >= cutoff30)));
+      const emergencyTrim = cleanDeduped.filter(t => t && (t._syncStatus === 'pending' || (t.date && t.date >= cutoff30)));
       try {
         localStorage.setItem('delivery_tickets', JSON.stringify(emergencyTrim));
         return true;
@@ -3590,23 +3843,25 @@ export function getTickets() {
   try {
     deletedIds = JSON.parse(localStorage.getItem('delivery_deleted_tickets')) || [];
   } catch (e) {}
-  const deletedStrIds = deletedIds.map(String);
+  const deletedStrSet = new Set(deletedIds.map(String));
 
   if (inMemoryHistoricalTickets.size === 0) {
-    return Array.isArray(local) ? local.filter(t => t && t.id !== undefined && t.id !== null && !deletedStrIds.includes(String(t.id))) : [];
+    return Array.isArray(local)
+      ? dedupeTicketsById(local.filter(t => t && t.id !== undefined && t.id !== null && !deletedStrSet.has(String(t.id))))
+      : [];
   }
 
   const mergedMap = new Map();
   // 1. Cargar tickets de la memoria RAM (histórico completo en sesión)
   inMemoryHistoricalTickets.forEach((t, id) => {
-    if (t && id !== undefined && id !== null && !deletedStrIds.includes(String(id))) {
+    if (t && id !== undefined && id !== null && !deletedStrSet.has(String(id))) {
       mergedMap.set(String(id), t);
     }
   });
   // 2. Sobrescribir con tickets locales (pueden contener estados recientes o pendientes)
   if (Array.isArray(local)) {
     local.forEach(t => {
-      if (t && t.id !== undefined && t.id !== null && !deletedStrIds.includes(String(t.id))) {
+      if (t && t.id !== undefined && t.id !== null && !deletedStrSet.has(String(t.id))) {
         mergedMap.set(String(t.id), t);
       }
     });
@@ -3616,14 +3871,27 @@ export function getTickets() {
 }
 
 export async function saveTickets(tickets) {
+  bumpLocalWriteGeneration();
   const delSet = getDeletedTicketIdsSet();
-  const cleanTickets = Array.isArray(tickets) ? tickets.filter(t => t && !delSet.has(String(t.id))) : [];
+  const cleanTickets = dedupeTicketsById(Array.isArray(tickets) ? tickets.filter(t => t && !delSet.has(String(t.id))) : []);
   safeSaveTickets(cleanTickets);
   if (supabase) {
     isSaving++;
     try {
       const freshDelSet = getDeletedTicketIdsSet();
-      let pendingTickets = cleanTickets.filter(t => t && t._syncStatus === 'pending' && !freshDelSet.has(String(t.id)));
+      // Solo subir con upsert completo los tickets nuevos/editados completos (excluir parciales offline
+      // de 'order'/'route_name'/'gps'/'status' para que saveTickets nunca resucite una parada borrada).
+      let pendingTickets = dedupeTicketsById(
+        cleanTickets.filter(t =>
+          t &&
+          t._syncStatus === 'pending' &&
+          !freshDelSet.has(String(t.id)) &&
+          t._pendingType !== 'order' &&
+          t._pendingType !== 'route_name' &&
+          t._pendingType !== 'gps' &&
+          t._pendingType !== 'status'
+        )
+      );
 
       if (pendingTickets.length === 0) {
         return { success: true };
@@ -4136,7 +4404,7 @@ export function calculateTaskPrice(tariffId, tariffs = null, modulePrice = null)
 // el formulario aunque la subida a la nube hubiera fallado. Ahora es async y
 // devuelve {success, error, ticket} para que quien llame pueda confirmar de
 // verdad antes de avisar al usuario.
-export async function addTicket(ticketData) {
+export async function addTicket(ticketData, options = {}) {
   const tickets = getTickets();
   const tariffs = getTariffs();
   const dormityTariffs = getDormityTariffs();
@@ -4226,30 +4494,30 @@ export async function addTicket(ticketData) {
   const parsedNotesForTicket = ticketData.notes ? parseTicketNotes(ticketData.notes) : {};
 
   const targetDate = ticketData.date || getLocalDateISO();
-  const normName = String(ticketData.customerName || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  const normAddr = String(ticketData.address || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const allowDuplicate = Boolean(options && options.allowDuplicate);
 
-  // Protección anti-duplicados por reintento de red o doble toque:
-  // Si ya existe en esta misma ruta y fecha una parada con el mismo cliente y dirección
-  // que esté pendiente de sincronizar (_syncStatus === 'pending') o haya sido creada
-  // en los últimos 3 minutos, reutilizamos su mismo ID en lugar de crear un duplicado.
+  // Protección anti-duplicados por reintento de red, doble toque o formato distinto tras geocodificar:
+  // Normaliza acentos, puntuación, código postal y tipo de vía ("C/" vs "Carrer").
+  // Si el usuario no confirmó explícitamente un 2º pedido (allowDuplicate), reutiliza el ID existente
+  // si está pendiente o se creó en los últimos 5 minutos en la misma fecha y ruta.
   const nowMs = Date.now();
-  const recentDuplicateIdx = (normName && normAddr)
+  const recentDuplicateIdx = (!allowDuplicate && ticketData.address)
     ? tickets.findIndex(t => {
         if (!t || t.furgoId !== ticketData.furgoId || t.date !== targetDate) return false;
-        const tName = String(t.customerName || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        const tAddr = String(t.address || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        if (tName !== normName || tAddr !== normAddr) return false;
+        const addrSame = areAddressesEquivalentForDup(t.address, ticketData.address);
+        if (!addrSame) return false;
+        const nameSame = !ticketData.customerName || !t.customerName || areNamesSimilarForDup(t.customerName, ticketData.customerName);
+        if (!nameSame) return false;
         if (t._syncStatus === 'pending') return true;
         const createdMs = t.createdAt ? new Date(t.createdAt).getTime() : 0;
-        return createdMs > 0 && (nowMs - createdMs) < 3 * 60 * 1000;
+        return createdMs > 0 && (nowMs - createdMs) < 5 * 60 * 1000;
       })
     : -1;
 
   const existingDuplicate = recentDuplicateIdx !== -1 ? tickets[recentDuplicateIdx] : null;
 
   const newTicket = {
-    id: existingDuplicate ? existingDuplicate.id : (Date.now().toString() + Math.random().toString(36).substring(2, 7)),
+    id: existingDuplicate ? String(existingDuplicate.id) : (Date.now().toString() + Math.random().toString(36).substring(2, 7)),
     date: targetDate,
     furgoId: ticketData.furgoId,
     furgoLabel: users.find(u => u.id === ticketData.furgoId)?.label || ticketData.furgoId,
@@ -4276,6 +4544,7 @@ export async function addTicket(ticketData) {
     dormityRouteType: ticketData.dormityRouteType,
     dormityServDiaOption: ticketData.dormityServDiaOption,
     _syncStatus: 'pending',
+    _pendingType: 'full',
     _pendingAt: Date.now(),
     ...(anyPriceNeedsReview ? { priceNeedsReview: true } : {})
   };
@@ -4285,8 +4554,14 @@ export async function addTicket(ticketData) {
   } else {
     tickets.push(newTicket);
   }
+  registerRecentCreatedTicket(newTicket);
   const result = await saveTickets(tickets);
-  return { ...result, ticket: newTicket, savedLocally: true };
+  // Refrescar el escudo con el ticket limpio (sin _syncStatus) si se confirmó en la nube
+  if (result && result.success) {
+    const { _syncStatus, _pendingAt, _pendingType, ...cleanNew } = newTicket;
+    registerRecentCreatedTicket(cleanNew);
+  }
+  return { ...result, ticket: newTicket, savedLocally: true, deduplicated: recentDuplicateIdx !== -1 };
 }
 
 // Actualizar un ticket existente
@@ -4417,6 +4692,7 @@ export async function updateTicket(updatedTicket) {
       dormityRouteType: updatedTicket.dormityRouteType !== undefined ? updatedTicket.dormityRouteType : tickets[index].dormityRouteType,
       dormityServDiaOption: updatedTicket.dormityServDiaOption !== undefined ? updatedTicket.dormityServDiaOption : tickets[index].dormityServDiaOption,
       _syncStatus: 'pending',
+      _pendingType: 'full',
       _pendingAt: Date.now(),
       priceNeedsReview: anyPriceNeedsReview
     };
@@ -4424,6 +4700,42 @@ export async function updateTicket(updatedTicket) {
     return { ...result, ticket: tickets[index] };
   }
   return { success: false, error: new Error('Ticket no encontrado'), ticket: null };
+}
+
+// Actualiza únicamente lat/lng de paradas geocodificadas durante optimización, sin upsert de fila completa
+export async function updateTicketsCoords(coordUpdates) {
+  if (!Array.isArray(coordUpdates) || coordUpdates.length === 0) return { success: true };
+  bumpLocalWriteGeneration();
+  const byId = new Map();
+  coordUpdates.forEach(item => {
+    if (item && item.id !== undefined && item.lat != null && item.lng != null) {
+      byId.set(String(item.id), { lat: item.lat, lng: item.lng });
+    }
+  });
+  if (byId.size === 0) return { success: true };
+  const current = getTickets();
+  const updated = current.map(t => {
+    if (!t) return t;
+    const c = byId.get(String(t.id));
+    if (!c) return t;
+    return { ...t, lat: c.lat, lng: c.lng };
+  });
+  safeSaveTickets(updated);
+  if (supabase) {
+    isSaving++;
+    try {
+      await Promise.all(
+        Array.from(byId.entries()).map(([id, c]) =>
+          supabase.from('delivery_tickets').update({ lat: c.lat, lng: c.lng }).eq('id', id)
+        )
+      );
+    } catch (e) {
+      console.warn('Error actualizando coordenadas parciales:', e);
+    } finally {
+      releaseSavingLock();
+    }
+  }
+  return { success: true };
 }
 
 // Actualizar el estado de un ticket de forma atómica y verificada en Supabase
@@ -4649,42 +4961,48 @@ export async function updateTicketStatus(ticketId, status, failureReason = '', c
   }
 }
 
-// Eliminar un lote de tickets de forma atómica (evita condiciones de carrera al vaciar rutas)
+// Eliminar un lote de tickets de forma atómica (evita condiciones de carrera al vaciar rutas y respeta límite MAX_VALUES=500)
 export async function deleteTicketsBatch(ticketIds) {
-  const cleanIds = (Array.isArray(ticketIds) ? ticketIds : [ticketIds]).map(String).filter(Boolean);
+  const cleanIds = Array.from(new Set((Array.isArray(ticketIds) ? ticketIds : [ticketIds]).map(String).filter(Boolean)));
   if (cleanIds.length === 0) return { success: true };
 
-  // 1. Registrar inmediatamente los IDs en el escudo local y remoto (deleted_ticket_ids)
-  // y purgarlos de localStorage e inMemoryHistoricalTickets
-  await registerDeletedTicketIds(cleanIds, true);
+  bumpLocalWriteGeneration();
+  isSaving++;
+  try {
+    // 1. Registrar inmediatamente los IDs en el escudo local y remoto (deleted_ticket_ids)
+    // y purgarlos de localStorage, RAM y recentCreatedTickets
+    await registerDeletedTicketIds(cleanIds, true);
 
-  if (supabase) {
-    const { error } = await secureDelete('delivery_tickets', cleanIds);
-    if (error) {
-      console.warn("secureDelete error en lote, intentando borrado directo:", error);
-      try {
-        const { error: directErr } = await supabase.from('delivery_tickets').delete().in('id', cleanIds);
-        if (!directErr) {
-          broadcastRealtimeEvent('ticket_deleted', {
-            ticketId: cleanIds[0],
-            ticketIds: cleanIds,
-            timestamp: Date.now()
-          });
-          return { success: true };
+    if (supabase) {
+      const CHUNK_SIZE = 400; // secure-delete permite hasta 500 por petición
+      let lastError = null;
+      for (let i = 0; i < cleanIds.length; i += CHUNK_SIZE) {
+        const chunk = cleanIds.slice(i, i + CHUNK_SIZE);
+        const { error } = await secureDelete('delivery_tickets', chunk);
+        if (error) {
+          console.warn("secureDelete error en lote, intentando borrado directo:", error);
+          try {
+            const { error: directErr } = await supabase.from('delivery_tickets').delete().in('id', chunk);
+            if (directErr) lastError = directErr;
+          } catch (ex) {
+            lastError = ex;
+          }
         }
-        return { success: false, error: directErr };
-      } catch (ex) {
-        return { success: false, error: ex };
       }
+      if (lastError) {
+        return { success: false, error: lastError };
+      }
+      broadcastRealtimeEvent('ticket_deleted', {
+        ticketId: cleanIds[0],
+        ticketIds: cleanIds,
+        timestamp: Date.now()
+      });
+      return { success: true };
     }
-    broadcastRealtimeEvent('ticket_deleted', {
-      ticketId: cleanIds[0],
-      ticketIds: cleanIds,
-      timestamp: Date.now()
-    });
     return { success: true };
+  } finally {
+    releaseSavingLock();
   }
-  return { success: true };
 }
 
 // Eliminar un ticket individual
@@ -6572,150 +6890,47 @@ export function getRouteManualStatus(furgoId, date) {
 
 // Cambiar la fecha completa de una ruta (tickets y turnos)
 export async function moveRouteDate(furgoId, oldDate, newDate) {
-  const tickets = getTickets();
-  const shifts = getShifts();
+  bumpLocalWriteGeneration();
+  isSaving++;
+  try {
+    const tickets = getTickets();
+    const shifts = getShifts();
 
-  // Fix: antes, ni los tickets ni el turno se marcaban con _syncStatus:'pending'.
-  // syncFromCloud() protege de sobrescrituras precisamente a los registros marcados
-  // como 'pending' (ver el filtro pendingLocal más arriba en este archivo). Sin esa
-  // marca, si un sync desde la nube llegaba mientras esta subida todavía estaba en
-  // curso (o fallaba), el cambio de fecha se revertía en silencio a la fecha vieja,
-  // sin ningún aviso ni error visible.
+    // 1. Cambiar la fecha de los tickets (un único saveTickets con anti-regresión y campos Dormity completos)
+    const ticketsToUpdate = tickets.filter(t => t.furgoId === furgoId && t.date === oldDate);
+    ticketsToUpdate.forEach(t => {
+      t.date = newDate;
+      t._syncStatus = 'pending';
+      t._pendingType = 'full';
+      t._pendingAt = Date.now();
+    });
+    const saveTicketsRes = await saveTickets(tickets);
+    let remoteSyncError = (saveTicketsRes && saveTicketsRes.success === false) ? (saveTicketsRes.error || new Error('Error guardando fecha de tickets')) : null;
 
-  // 1. Filtrar e ir cambiando la fecha de los tickets
-  const ticketsToUpdate = tickets.filter(t => t.furgoId === furgoId && t.date === oldDate);
-  ticketsToUpdate.forEach(t => {
-    t.date = newDate;
-    t._syncStatus = 'pending';
-    t._pendingAt = Date.now();
-  });
-  await saveTickets(tickets);
-
-  // 2. Filtrar e ir cambiando la fecha y el ID canónico del turno (shift)
-  const oldShiftId = `${furgoId}_${oldDate}`;
-  const newShiftId = `${furgoId}_${newDate}`;
-  const shiftIndex = shifts.findIndex(s => s.furgoId === furgoId && s.date === oldDate);
-  let shiftToUpsert = null;
-  if (shiftIndex !== -1) {
-    shifts[shiftIndex].id = newShiftId;
-    shifts[shiftIndex].date = newDate;
-    shifts[shiftIndex]._syncStatus = 'pending';
-    shiftToUpsert = shifts[shiftIndex];
-    await saveShifts(shifts, newShiftId);
-    if (supabase && oldShiftId !== newShiftId) {
-      secureDelete('delivery_shifts', [oldShiftId]).catch(() => {});
-      secureDelete('delivery_settings', [`shift_meta_${oldShiftId}`]).catch(() => {});
+    // 2. Cambiar la fecha y el ID canónico del turno (shift)
+    const oldShiftId = `${furgoId}_${oldDate}`;
+    const newShiftId = `${furgoId}_${newDate}`;
+    const shiftIndex = shifts.findIndex(s => s.furgoId === furgoId && s.date === oldDate);
+    let shiftToUpsert = null;
+    if (shiftIndex !== -1) {
+      shifts[shiftIndex].id = newShiftId;
+      shifts[shiftIndex].date = newDate;
+      shifts[shiftIndex]._syncStatus = 'pending';
+      shiftToUpsert = shifts[shiftIndex];
+      const saveShiftRes = await saveShifts(shifts, newShiftId);
+      if (saveShiftRes && saveShiftRes.success === false) {
+        remoteSyncError = remoteSyncError || saveShiftRes.error;
+      }
+      if (supabase && oldShiftId !== newShiftId) {
+        secureDelete('delivery_shifts', [oldShiftId]).catch(() => {});
+        secureDelete('delivery_settings', [`shift_meta_${oldShiftId}`]).catch(() => {});
+      }
     }
+
+    return { ticketsCount: ticketsToUpdate.length, hasShift: !!shiftToUpsert, remoteSyncError };
+  } finally {
+    releaseSavingLock();
   }
-
-  // 3. Sincronizar remotamente si Supabase está activo
-  let remoteSyncError = null;
-  if (supabase) {
-    try {
-      // Upsert tickets
-      if (ticketsToUpdate.length > 0) {
-        const ticketsFormatted = ticketsToUpdate.map(t => ({
-          id: t.id,
-          date: t.date,
-          furgo_id: t.furgoId,
-          furgo_label: t.furgoLabel,
-          route_name: t.routeName,
-          customer_name: t.customerName,
-          phone: t.phone,
-          address: t.address,
-          postcode: t.postcode,
-          notes: t.notes,
-          cod_amount: t.codAmount,
-          tasks: Array.isArray(t.tasks) ? t.tasks : [],
-          total_price: t.totalPrice,
-          status: t.status,
-          failure_reason: t.failureReason || '',
-          lat: t.lat,
-          lng: t.lng,
-          completed_lat: t.completedLat,
-          completed_lng: t.completedLng,
-          route_order: t.routeOrder,
-          created_at: t.createdAt,
-          created_by: t.createdBy || 'admin'
-        }));
-        const { error: ticketsErr } = await supabase.from('delivery_tickets').upsert(ticketsFormatted);
-        if (ticketsErr) {
-          console.error("Error al subir el cambio de fecha de tickets a Supabase:", ticketsErr);
-          remoteSyncError = ticketsErr;
-        }
-      }
-
-      // Upsert shift
-      if (shiftToUpsert) {
-        const { error: shiftErr } = await supabase.from('delivery_shifts').upsert({
-          id: shiftToUpsert.id,
-          date: shiftToUpsert.date,
-          furgo_id: shiftToUpsert.furgoId,
-          status: shiftToUpsert.status,
-          created_by: shiftToUpsert.createdBy || 'admin'
-        });
-        if (shiftErr) {
-          console.error("Error al subir el cambio de fecha del turno a Supabase:", shiftErr);
-          remoteSyncError = remoteSyncError || shiftErr;
-        }
-        const meta = {
-          helper: shiftToUpsert.helper || '',
-          helper2: shiftToUpsert.helper2 || '',
-          matricula: shiftToUpsert.matricula || '',
-          customDriver: shiftToUpsert.customDriver || '',
-          observations: shiftToUpsert.observations || '',
-          routeName: shiftToUpsert.routeName || '',
-          kms: shiftToUpsert.kms || null,
-          startKms: shiftToUpsert.startKms || null,
-          endKms: shiftToUpsert.endKms || null,
-          summary: shiftToUpsert.summary || null
-        };
-        const { error: metaErr } = await supabase.from('delivery_settings').upsert({
-          key: `shift_meta_${shiftToUpsert.id}`,
-          value: JSON.stringify(meta)
-        });
-        if (metaErr) {
-          console.error("Error al subir metadatos del turno a Supabase:", metaErr);
-          remoteSyncError = remoteSyncError || metaErr;
-        }
-      }
-
-      // Si todo se subió bien, quitar la marca 'pending' de los registros afectados
-      if (!remoteSyncError) {
-        try {
-          const currentTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
-          const movedIds = new Set(ticketsToUpdate.map(t => t.id));
-          const clearedTickets = currentTickets.map(t => {
-            if (t && movedIds.has(t.id) && t._syncStatus === 'pending') {
-              const { _syncStatus, ...rest } = t;
-              return rest;
-            }
-            return t;
-          });
-          safeSaveTickets(clearedTickets);
-
-          if (shiftToUpsert) {
-            const currentShifts = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
-            const clearedShifts = currentShifts.map(s => {
-              if (s && s.id === shiftToUpsert.id && s._syncStatus === 'pending') {
-                const { _syncStatus, ...rest } = s;
-                return rest;
-              }
-              return s;
-            });
-            safeStorageSet('delivery_shifts', JSON.stringify(clearedShifts));
-          }
-        } catch (e) {
-          console.error("Error limpiando _syncStatus tras mover fecha de ruta:", e);
-        }
-      }
-    } catch (e) {
-      console.error("Error inesperado sincronizando el cambio de fecha de ruta con Supabase:", e);
-      remoteSyncError = e;
-    }
-  }
-
-  return { ticketsCount: ticketsToUpdate.length, hasShift: !!shiftToUpsert, remoteSyncError };
 }
 
 // Obtener la lista de ayudantes configurados
