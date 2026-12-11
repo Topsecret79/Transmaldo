@@ -14730,6 +14730,41 @@ function App() {
       transition: 'all 0.2s ease'
     };
 
+    const miniFloatingBtnStyle = {
+      width: '30px',
+      height: '30px',
+      borderRadius: '50%',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      cursor: 'pointer',
+      backdropFilter: 'blur(10px)',
+      boxShadow: '0 3px 10px rgba(0,0,0,0.3)',
+      padding: 0,
+      margin: 0,
+      transition: 'all 0.2s ease'
+    };
+    const activeMapStyleIcon = {
+      streets: '🗺️',
+      nav_day: '🚚',
+      nav_night: '🌙',
+      satellite: '🛰️',
+      standard_day: '✨',
+      standard_dusk: '🌇',
+      standard_night: '🌃',
+      standard_satellite: '🛰️'
+    }[mapStyleMode] || '🗺️';
+    const activeMapStyleLabel = {
+      streets: 'Clásico',
+      nav_day: 'Nav. Día',
+      nav_night: 'Nav. Noche',
+      satellite: 'Satélite',
+      standard_day: 'Standard 3D (Día)',
+      standard_dusk: 'Standard 3D (Atardecer)',
+      standard_night: 'Standard 3D (Noche)',
+      standard_satellite: 'Satélite 3D HD'
+    }[mapStyleMode] || 'Clásico';
+
     return (
       <div style={{ 
         position: 'absolute', 
@@ -14737,8 +14772,9 @@ function App() {
         left: `${mapControlsPos.left}px`, 
         zIndex: 999, 
         display: 'flex', 
-        flexDirection: 'column', 
-        gap: '8px' 
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: '6px' 
       }}>
         <div 
           onMouseDown={handleMapControlsDragStart}
@@ -14851,52 +14887,54 @@ function App() {
             🧭
           </span>
         </button>
-        <select
-          value={mapStyleMode}
-          onChange={(e) => handleMapStyleChange(e.target.value)}
-          title="Cambiar estilo visual del mapa (Clásico / Navegación Día / Navegación Noche / Satélite)"
+        <div
+          title={`Estilo de mapa: ${activeMapStyleLabel} (toca para cambiar)`}
           style={{
-            background: 'rgba(15, 23, 42, 0.88)',
+            ...miniFloatingBtnStyle,
+            position: 'relative',
+            background: 'rgba(15, 23, 42, 0.85)',
             border: '1px solid var(--primary)',
-            backdropFilter: 'blur(12px)',
             color: '#f8fafc',
-            padding: '4px 7px',
-            height: '30px',
-            fontSize: '0.72rem',
-            fontWeight: '700',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.35)',
-            outline: 'none'
+            fontSize: '0.88rem'
           }}
         >
-          <option value="streets" style={{ color: '#000', background: '#fff' }}>🗺️ Clásico</option>
-          <option value="nav_day" style={{ color: '#000', background: '#fff' }}>🚚 Nav. Día</option>
-          <option value="nav_night" style={{ color: '#000', background: '#fff' }}>🌙 Nav. Noche</option>
-          <option value="satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Satélite</option>
-          <optgroup label="✨ Mapas Nuevos (3D)" style={{ color: '#000', background: '#fff' }}>
-            <option value="standard_day" style={{ color: '#000', background: '#fff' }}>✨ Standard 3D (Día)</option>
-            <option value="standard_dusk" style={{ color: '#000', background: '#fff' }}>🌇 Standard 3D (Atardecer)</option>
-            <option value="standard_night" style={{ color: '#000', background: '#fff' }}>🌃 Standard 3D (Noche)</option>
-            <option value="standard_satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Satélite 3D HD</option>
-          </optgroup>
-        </select>
+          <span style={{ pointerEvents: 'none', lineHeight: 1 }}>{activeMapStyleIcon}</span>
+          <select
+            value={mapStyleMode}
+            onChange={(e) => handleMapStyleChange(e.target.value)}
+            aria-label="Cambiar estilo de mapa"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              opacity: 0,
+              cursor: 'pointer',
+              fontSize: '16px'
+            }}
+          >
+            <option value="streets" style={{ color: '#000', background: '#fff' }}>🗺️ Clásico</option>
+            <option value="nav_day" style={{ color: '#000', background: '#fff' }}>🚚 Nav. Día</option>
+            <option value="nav_night" style={{ color: '#000', background: '#fff' }}>🌙 Nav. Noche</option>
+            <option value="satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Satélite</option>
+            <optgroup label="✨ Mapas Nuevos (3D)" style={{ color: '#000', background: '#fff' }}>
+              <option value="standard_day" style={{ color: '#000', background: '#fff' }}>✨ Standard 3D (Día)</option>
+              <option value="standard_dusk" style={{ color: '#000', background: '#fff' }}>🌇 Standard 3D (Atardecer)</option>
+              <option value="standard_night" style={{ color: '#000', background: '#fff' }}>🌃 Standard 3D (Noche)</option>
+              <option value="standard_satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Satélite 3D HD</option>
+            </optgroup>
+          </select>
+        </div>
         <button
           type="button"
           onClick={handleToggleMapTraffic}
           title={showMapTraffic ? 'Ocultar tráfico en tiempo real' : 'Mostrar tráfico en tiempo real'}
           style={{
-            background: showMapTraffic ? 'rgba(245, 158, 11, 0.92)' : 'rgba(15, 23, 42, 0.88)',
+            ...miniFloatingBtnStyle,
+            background: showMapTraffic ? 'rgba(245, 158, 11, 0.92)' : 'rgba(15, 23, 42, 0.85)',
             border: showMapTraffic ? '1px solid #fbbf24' : '1px solid rgba(148, 163, 184, 0.45)',
-            backdropFilter: 'blur(12px)',
             color: showMapTraffic ? '#111827' : '#f8fafc',
-            padding: '4px 8px',
-            height: '30px',
-            fontSize: '0.72rem',
-            fontWeight: '700',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.35)'
+            fontSize: '0.82rem'
           }}
         >
           🚦
@@ -14906,17 +14944,13 @@ function App() {
           onClick={handleToggleMap3D}
           title={isMap3D ? 'Volver a vista plana 2D' : 'Activar vista inclinada 3D'}
           style={{
-            background: isMap3D ? 'rgba(59, 130, 246, 0.92)' : 'rgba(15, 23, 42, 0.88)',
+            ...miniFloatingBtnStyle,
+            background: isMap3D ? 'rgba(59, 130, 246, 0.92)' : 'rgba(15, 23, 42, 0.85)',
             border: isMap3D ? '1px solid #60a5fa' : '1px solid rgba(148, 163, 184, 0.45)',
-            backdropFilter: 'blur(12px)',
             color: '#f8fafc',
-            padding: '4px 8px',
-            height: '30px',
-            fontSize: '0.72rem',
+            fontSize: '0.64rem',
             fontWeight: '800',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.35)'
+            letterSpacing: '-0.02em'
           }}
         >
           {isMap3D ? '3D' : '2D'}
@@ -23112,73 +23146,6 @@ function App() {
               title="Muestra u oculta las cajas de filtros para dejar más espacio libre al mapa"
             >
               {showMapFiltersPanel ? '🔼 Ocultar Filtros' : '🔽 Mostrar Filtros'}
-            </button>
-
-            <select
-              value={mapStyleMode}
-              onChange={(e) => handleMapStyleChange(e.target.value)}
-              title="Cambiar estilo visual del mapa (Clásico por defecto, Navegación Día, Navegación Noche o Satélite)"
-              style={{
-                fontSize: '0.73rem',
-                padding: '3px 8px',
-                height: '28px',
-                borderRadius: '8px',
-                fontWeight: '700',
-                cursor: 'pointer',
-                background: 'rgba(15, 23, 42, 0.75)',
-                border: '1px solid rgba(56, 189, 248, 0.4)',
-                color: '#e0f2fe',
-                outline: 'none'
-              }}
-            >
-              <option value="streets" style={{ color: '#000', background: '#fff' }}>🗺️ Mapa: Clásico</option>
-              <option value="nav_day" style={{ color: '#000', background: '#fff' }}>🚚 Mapa: Navegación Día</option>
-              <option value="nav_night" style={{ color: '#000', background: '#fff' }}>🌙 Mapa: Navegación Noche</option>
-              <option value="satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Mapa: Satélite + Calles</option>
-              <optgroup label="✨ Mapas Nuevos (Standard 3D)" style={{ color: '#000', background: '#fff' }}>
-                <option value="standard_day" style={{ color: '#000', background: '#fff' }}>✨ Mapa: Standard 3D Día</option>
-                <option value="standard_dusk" style={{ color: '#000', background: '#fff' }}>🌇 Mapa: Standard 3D Atardecer</option>
-                <option value="standard_night" style={{ color: '#000', background: '#fff' }}>🌃 Mapa: Standard 3D Noche</option>
-                <option value="standard_satellite" style={{ color: '#000', background: '#fff' }}>🛰️ Mapa: Satélite 3D HD</option>
-              </optgroup>
-            </select>
-
-            <button
-              type="button"
-              onClick={handleToggleMapTraffic}
-              title={showMapTraffic ? 'Ocultar capa de tráfico en tiempo real' : 'Activar capa de tráfico en tiempo real'}
-              style={{
-                fontSize: '0.73rem',
-                padding: '3px 8px',
-                height: '28px',
-                borderRadius: '8px',
-                fontWeight: '700',
-                cursor: 'pointer',
-                background: showMapTraffic ? 'rgba(245, 158, 11, 0.92)' : 'rgba(15, 23, 42, 0.75)',
-                border: showMapTraffic ? '1px solid #fbbf24' : '1px solid rgba(56, 189, 248, 0.4)',
-                color: showMapTraffic ? '#111827' : '#e0f2fe'
-              }}
-            >
-              🚦 Tráfico
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleMap3D}
-              title={isMap3D ? 'Cambiar a vista plana 2D' : 'Cambiar a vista inclinada 3D'}
-              style={{
-                fontSize: '0.73rem',
-                padding: '3px 8px',
-                height: '28px',
-                borderRadius: '8px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                background: isMap3D ? 'rgba(59, 130, 246, 0.92)' : 'rgba(15, 23, 42, 0.75)',
-                border: isMap3D ? '1px solid #60a5fa' : '1px solid rgba(56, 189, 248, 0.4)',
-                color: '#e0f2fe'
-              }}
-            >
-              {isMap3D ? '🏙️ 3D' : '🗺️ 2D'}
             </button>
 
             {(() => {
