@@ -464,6 +464,8 @@ import {
   getShiftStatus,
   closeShift,
   reopenShift,
+  getBlockCloseWithPending,
+  saveBlockCloseWithPending,
   resetMonthlyShifts,
   getShift,
   saveShiftRoute,
@@ -1108,6 +1110,7 @@ function App() {
   const [tvRanges, setTvRanges] = useState(() => getTVRanges());
   const [tvRangesDraft, setTvRangesDraft] = useState(() => getTVRanges());
   const tvRangeLabels = getTVRangeLabels(tvRanges);
+  const [blockCloseWithPending, setBlockCloseWithPending] = useState(() => getBlockCloseWithPending());
   const [kmPrice, setKmPrice] = useState(0.43);
   const [fuelPrice, setFuelPrice] = useState(1.65);
   const [shiftKmsInput, setShiftKmsInput] = useState('');
@@ -4182,6 +4185,7 @@ function App() {
         ? prev
         : loadedTvRanges
     ));
+    setBlockCloseWithPending(getBlockCloseWithPending());
     setKmPrice(getKmPrice(targetUserId) || 0.43);
     setFuelPrice(getFuelPrice(targetUserId) || 1.65);
     setAppName(getAppName(targetUserId) || 'My Delivery Team');
@@ -4884,6 +4888,7 @@ function App() {
       'delivery_fleet_maintenance_logs',
       'delivery_fleet_daily_logs',
       'delivery_deleted_tickets',
+      'delivery_deleted_shifts',
       'delivery_employees',
     ];
     operationalKeys.forEach(key => localStorage.removeItem(key));
@@ -7763,8 +7768,20 @@ function App() {
     };
   };
 
-  const handleConfirmCloseShift = async (furgoId, date) => {
+  const handleConfirmCloseShift = async (furgoId, date, options = {}) => {
     const dayTickets = tickets.filter(t => t.furgoId === furgoId && t.date === date);
+
+    // Validaciones obligatorias para chofer (también al entrar desde "Ver Resumen del Día")
+    if (currentUser && currentUser.role === 'repartidor') {
+      if (dayTickets.length === 0) {
+        triggerAlert('No puedes cerrar un turno sin registrar entregas para ese día.', 'error');
+        return false;
+      }
+      if (adminAllowsShiftFields && (!driverRouteName || !driverRouteName.trim() || !driverCustomDriver || !driverCustomDriver.trim() || !driverMatricula || !driverMatricula.trim())) {
+        triggerAlert('La Ruta del Turno, el Chofer y la Matrícula del vehículo son campos obligatorios para poder finalizar el turno.', 'error');
+        return false;
+      }
+    }
     
     // Condicional de bloqueo: No permitir cerrar turno si existen paradas de ruta rápida incompletas (sin nombre real de cliente o sin mercancía/servicios)
     const incompleteTickets = dayTickets.filter(t => {
@@ -7784,6 +7801,16 @@ function App() {
     }
 
     const pendingTickets = dayTickets.filter(t => !t.status || t.status === 'pending' || t.status === 'transit');
+
+    if (pendingTickets.length > 0 && blockCloseWithPending && currentUser && currentUser.role === 'repartidor') {
+      const pendingNames = pendingTickets.map(t => t.customerName || 'Sin nombre').slice(0, 4).join(', ');
+      const extraPending = pendingTickets.length > 4 ? ` y ${pendingTickets.length - 4} más` : '';
+      triggerAlert(
+        `⛔ No se puede cerrar el turno: Todavía tienes ${pendingTickets.length} parada(s) pendiente(s) o en tránsito (${pendingNames}${extraPending}). Márcalas como entregadas o fallidas antes de finalizar el turno.`,
+        'error'
+      );
+      return false;
+    }
     
     // Validar datos de flota si está activo y es chofer
     if (adminAllowsFleetInput && currentUser && currentUser.role === 'repartidor') {
@@ -7820,7 +7847,9 @@ function App() {
 
     if (window.confirm(confirmMsg)) {
       const summary = getShiftSummary(furgoId, date);
-      let kms = parseFloat(shiftKmsInput) || 0;
+      let kms = options && options.kmsOverride !== undefined
+        ? (parseFloat(options.kmsOverride) || 0)
+        : (parseFloat(shiftKmsInput) || 0);
       summary.kms = kms;
       const existingS = shifts.find(item => item.furgoId === furgoId && item.date === date);
       const ticketRoute = dayTickets.find(t => t.routeName)?.routeName || '';
@@ -8026,17 +8055,20 @@ function App() {
         ...existingShift,
         kms: kms,
         _syncStatus: 'pending',
-        summary: {
-          ...(existingShift.summary || summary),
-          kms: kms
-        }
+        _pendingType: 'meta',
+        summary: existingShift.status === 'closed'
+          ? {
+              ...(existingShift.summary || summary),
+              kms: kms
+            }
+          : null
       };
       shiftsList[existingIndex] = updatedShift;
-      result = await saveShifts(shiftsList, updatedShift.id);
+      result = await saveShifts(shiftsList, updatedShift.id, { statusIntent: 'meta' });
     } else {
-      const summary = getShiftSummary(furgoId, date);
-      summary.kms = kms;
-      result = await closeShift(furgoId, date, summary);
+      triggerAlert('No se encontró el turno activo (puede haber sido borrado o reabierto). Recarga y verifica.', 'error');
+      setShowShiftModal(false);
+      return;
     }
 
     loadData();
@@ -10073,7 +10105,9 @@ function App() {
                       setShowShiftModal(true);
                       return;
                     }
-                    const success = await handleConfirmCloseShift(activeRouteContext.furgoId, activeRouteContext.date);
+                    const savedRouteKms = getRouteKms(activeRouteContext.furgoId, activeRouteContext.date) || 0;
+                    setShiftKmsInput('');
+                    const success = await handleConfirmCloseShift(activeRouteContext.furgoId, activeRouteContext.date, { kmsOverride: savedRouteKms });
                     if (success) {
                       const remaining = activeRoutes.filter(r => r.id !== currentRouteId);
                       setActiveRoutes(remaining);
@@ -20151,7 +20185,7 @@ function App() {
           const monthShiftsMap = new Map();
 
           (shifts || []).forEach(s => {
-            if (s && s.date && s.date.startsWith(monthPrefix) && (s.status === 'closed' || s.closedAt)) {
+            if (s && s.date && s.date.startsWith(monthPrefix) && s.status === 'closed') {
               monthShiftsMap.set(s.id, s);
             }
           });
@@ -20160,7 +20194,7 @@ function App() {
             const dStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
             const dayList = getShiftsForDay(dStr);
             dayList.forEach(s => {
-              if (s && (s.status === 'closed' || s.closedAt)) {
+              if (s && s.status === 'closed') {
                 if (!monthShiftsMap.has(s.id)) {
                   monthShiftsMap.set(s.id, s);
                 } else {
@@ -21006,14 +21040,14 @@ function App() {
           const modalDaysInMonth = new Date(modalYear, modalMonth + 1, 0).getDate();
           const liveMonthShiftsMap = new Map();
           (shifts || []).forEach(s => {
-            if (s && s.date && s.date.startsWith(modalMonthPrefix) && (s.status === 'closed' || s.closedAt)) {
+            if (s && s.date && s.date.startsWith(modalMonthPrefix) && s.status === 'closed') {
               liveMonthShiftsMap.set(s.id, s);
             }
           });
           for (let d = 1; d <= modalDaysInMonth; d++) {
             const dStr = `${modalYear}-${String(modalMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
             getShiftsForDay(dStr).forEach(s => {
-              if (s && (s.status === 'closed' || s.closedAt)) {
+              if (s && s.status === 'closed') {
                 const prev = liveMonthShiftsMap.get(s.id);
                 liveMonthShiftsMap.set(s.id, prev ? {
                   ...prev,
@@ -27877,9 +27911,9 @@ function App() {
                     // Excluir furgonetas cuyo administrador no tiene contratado/autorizado el módulo de turnos
                     if (!isFurgoAuthorizedForCalendar(s.furgoId)) return false;
 
-                    // Filtrar por estado si se especifica
-                    if (shiftFilterStatus === 'closed' && s.status !== 'closed' && !s.closedAt) return false;
-                    if (shiftFilterStatus === 'open' && (s.status === 'closed' || s.closedAt)) return false;
+                    // Filtrar por estado si se especifica (criterio unificado v335: solo status === 'closed')
+                    if (shiftFilterStatus === 'closed' && s.status !== 'closed') return false;
+                    if (shiftFilterStatus === 'open' && s.status === 'closed') return false;
 
                     // Role filter
                     if (currentUser?.role === 'repartidor') {
@@ -27929,7 +27963,7 @@ function App() {
                         {closedShiftsList.map(s => {
                           const furgoLabel = users.find(u => u.id === s.furgoId)?.label || s.furgoId;
                           const summary = (s.summary && typeof s.summary === 'object') ? s.summary : getShiftSummary(s.furgoId, s.date);
-                          const isShiftClosed = s.status === 'closed' || Boolean(s.closedAt);
+                          const isShiftClosed = s.status === 'closed';
                           const shiftRouteDisplay = s.routeName || summary?.routeName || '';
                           return (
                             <tr key={s.id}>
@@ -27972,13 +28006,27 @@ function App() {
                               </td>
                               <td style={{ fontSize: '0.85rem' }}>
                                 {isShiftClosed ? (
-                                  <span style={{ color: 'var(--danger)', fontWeight: '600' }}>
-                                    🔒 Cerrado {s.closedAt ? `(${new Date(s.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}
-                                  </span>
+                                  <div>
+                                    <span style={{ color: 'var(--danger)', fontWeight: '600' }}>
+                                      🔒 Cerrado {s.closedAt ? `(${new Date(s.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}
+                                    </span>
+                                    {s.closedBy && (
+                                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                        por {s.closedBy}
+                                      </div>
+                                    )}
+                                  </div>
                                 ) : (
-                                  <span style={{ color: 'var(--success)', fontWeight: '600' }}>
-                                    🟢 Abierto {s.openedAt ? `(${new Date(s.openedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}
-                                  </span>
+                                  <div>
+                                    <span style={{ color: 'var(--success)', fontWeight: '600' }}>
+                                      🟢 Abierto {s.openedAt ? `(${new Date(s.openedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}
+                                    </span>
+                                    {s.reopenedBy && s.reopenedAt && (
+                                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                        reabierto por {s.reopenedBy}
+                                      </div>
+                                    )}
+                                  </div>
                                 )}
                               </td>
                               <td style={{ fontSize: '0.85rem' }}>
@@ -28018,7 +28066,11 @@ function App() {
                                   </button>
                                 ) : (
                                   <button 
-                                    onClick={() => handleConfirmCloseShift(s.furgoId, s.date)} 
+                                    onClick={() => {
+                                      const savedKms = getRouteKms(s.furgoId, s.date) || 0;
+                                      setShiftKmsInput('');
+                                      handleConfirmCloseShift(s.furgoId, s.date, { kmsOverride: savedKms });
+                                    }} 
                                     className="btn btn-secondary btn-small"
                                     style={{ margin: 0, border: '1px solid var(--success)', color: 'var(--success)', background: 'rgba(16, 185, 129, 0.05)', fontWeight: '600' }}
                                     title="Cerrar turno como administrador"
@@ -28906,6 +28958,41 @@ function App() {
                       Guardar Tramos de Pulgadas
                     </button>
                   </div>
+                </div>
+
+                {/* Regla editable de cierre de turno con paradas pendientes */}
+                <div className="block-section" style={{ marginBottom: '20px' }}>
+                  <div className="block-title">🔒 Control de Cierre de Turno (Choferes)</div>
+                  <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', cursor: 'pointer', marginTop: '8px' }}>
+                    <input
+                      type="checkbox"
+                      checked={blockCloseWithPending}
+                      onChange={async (e) => {
+                        const nextVal = e.target.checked;
+                        setBlockCloseWithPending(nextVal);
+                        const res = await saveBlockCloseWithPending(nextVal);
+                        if (res && res.success === false) {
+                          setBlockCloseWithPending(!nextVal);
+                          triggerAlert('No se pudo guardar el ajuste en el servidor. Inténtalo de nuevo.', 'error');
+                          return;
+                        }
+                        triggerAlert(
+                          nextVal
+                            ? '🔒 Bloqueo activado: los choferes no podrán cerrar turno con paradas pendientes o en tránsito.'
+                            : '🔓 Bloqueo desactivado: los choferes podrán cerrar turno con paradas pendientes tras confirmar el aviso.'
+                        );
+                      }}
+                      style={{ width: '18px', height: '18px', marginTop: '2px', accentColor: 'var(--primary)', cursor: 'pointer' }}
+                    />
+                    <div>
+                      <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>
+                        Impedir cerrar turno con paradas pendientes (Choferes)
+                      </div>
+                      <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', margin: '4px 0 0 0', lineHeight: '1.4' }}>
+                        Si está activado, el chofer deberá marcar todas las paradas como entregadas o fallidas antes de finalizar el turno (tampoco podrá saltarlo desde «Ver Resumen del Día»). Administradores y superadministradores siempre pueden cerrar con confirmación.
+                      </p>
+                    </div>
+                  </label>
                 </div>
 
                 <div className="block-section">
@@ -30303,7 +30390,7 @@ function App() {
                     {existingShift && existingShift.status === 'closed' && (
                       <>
                         <div style={{ marginTop: '15px', fontSize: '0.8rem', color: 'var(--text-muted)', textAlign: 'center', background: 'rgba(255,255,255,0.02)', padding: '8px', borderRadius: '6px' }}>
-                          🔒 Cierre realizado el: {new Date(existingShift.closedAt).toLocaleString()}
+                          🔒 Cierre realizado el: {existingShift.closedAt ? new Date(existingShift.closedAt).toLocaleString() : '—'}{existingShift.closedBy ? ` por ${existingShift.closedBy}` : ''}
                         </div>
                         {isAdminOrSuper && (
                           <div style={{ display: 'flex', gap: '10px', marginTop: '15px' }}>

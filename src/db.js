@@ -660,14 +660,182 @@ export async function registerDeletedTicketIds(idsToAdd, pushToCloud = true) {
   return mergedList;
 }
 
+// ==========================================
+// ESCUDO MULTI-DISPOSITIVO DE TURNOS (v335)
+// Evita re-cierres silenciosos, resurrección de turnos borrados y envenenamiento de cola offline
+// ==========================================
+const MAX_DELETED_SHIFT_TOMBSTONES = 1500;
+const SHIFT_STATUS_LOCK_MS = 45000;
+const recentShiftStatusLocks = new Map();
+
+function setShiftStatusLock(shiftId, status, statusUpdatedAt = new Date().toISOString()) {
+  if (!shiftId || !status) return;
+  recentShiftStatusLocks.set(String(shiftId), { status, at: Date.now(), statusUpdatedAt });
+}
+
+function getActiveShiftStatusLock(shiftId) {
+  if (!shiftId) return null;
+  const entry = recentShiftStatusLocks.get(String(shiftId));
+  if (!entry) return null;
+  if ((Date.now() - entry.at) > SHIFT_STATUS_LOCK_MS) {
+    recentShiftStatusLocks.delete(String(shiftId));
+    return null;
+  }
+  return entry;
+}
+
+function clearShiftStatusLock(shiftId) {
+  if (!shiftId) return;
+  recentShiftStatusLocks.delete(String(shiftId));
+}
+
+function getCurrentActorLabel() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('delivery_session') : null;
+    if (raw) {
+      const s = JSON.parse(raw);
+      return String(s?.username || s?.id || s?.email || 'admin').trim() || 'admin';
+    }
+  } catch (_) {}
+  return 'admin';
+}
+
+export function getDeletedShiftIdsList() {
+  try {
+    const raw = localStorage.getItem('delivery_deleted_shifts');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+export function getDeletedShiftIdsSet() {
+  return new Set(getDeletedShiftIdsList());
+}
+
+export async function registerDeletedShiftIds(idsToAdd, pushToCloud = true) {
+  const cleanNew = (Array.isArray(idsToAdd) ? idsToAdd : [idsToAdd]).map(String).filter(Boolean);
+  if (cleanNew.length === 0) return getDeletedShiftIdsList();
+
+  cleanNew.forEach(delId => clearShiftStatusLock(delId));
+
+  const currentList = getDeletedShiftIdsList();
+  const mergedList = Array.from(new Set([...currentList, ...cleanNew])).slice(-MAX_DELETED_SHIFT_TOMBSTONES);
+  safeStorageSet('delivery_deleted_shifts', JSON.stringify(mergedList));
+
+  try {
+    const delSet = new Set(mergedList);
+    const localShifts = JSON.parse(localStorage.getItem('delivery_shifts') || '[]');
+    if (Array.isArray(localShifts)) {
+      const filtered = localShifts.filter(s => s && !delSet.has(String(s.id)));
+      if (filtered.length !== localShifts.length) {
+        safeStorageSet('delivery_shifts', JSON.stringify(filtered));
+      }
+    }
+  } catch (_) {}
+
+  if (pushToCloud && supabase) {
+    try {
+      const { data: cloudRow } = await supabase
+        .from('delivery_settings')
+        .select('value')
+        .eq('key', 'deleted_shift_ids')
+        .maybeSingle();
+      let cloudList = [];
+      if (cloudRow && cloudRow.value) {
+        try {
+          const parsed = JSON.parse(cloudRow.value);
+          if (Array.isArray(parsed)) cloudList = parsed.map(String).filter(Boolean);
+        } catch (_) {}
+      }
+      const finalCloudList = Array.from(new Set([...cloudList, ...mergedList])).slice(-MAX_DELETED_SHIFT_TOMBSTONES);
+      safeStorageSet('delivery_deleted_shifts', JSON.stringify(finalCloudList));
+      await supabase.from('delivery_settings').upsert({
+        key: 'deleted_shift_ids',
+        value: JSON.stringify(finalCloudList)
+      });
+    } catch (e) {
+      console.warn('No se pudo sincronizar deleted_shift_ids en delivery_settings:', e);
+    }
+  }
+  return mergedList;
+}
+
+export async function unregisterDeletedShiftIds(idsToRemove, pushToCloud = true) {
+  const removeSet = new Set((Array.isArray(idsToRemove) ? idsToRemove : [idsToRemove]).map(String).filter(Boolean));
+  if (removeSet.size === 0) return getDeletedShiftIdsList();
+
+  const currentList = getDeletedShiftIdsList();
+  const nextList = currentList.filter(id => !removeSet.has(id));
+  if (nextList.length !== currentList.length) {
+    safeStorageSet('delivery_deleted_shifts', JSON.stringify(nextList));
+  }
+
+  if (pushToCloud && supabase) {
+    try {
+      const { data: cloudRow } = await supabase
+        .from('delivery_settings')
+        .select('value')
+        .eq('key', 'deleted_shift_ids')
+        .maybeSingle();
+      if (cloudRow && cloudRow.value) {
+        const parsed = JSON.parse(cloudRow.value);
+        if (Array.isArray(parsed)) {
+          const filteredCloud = parsed.map(String).filter(id => id && !removeSet.has(id));
+          if (filteredCloud.length !== parsed.length) {
+            await supabase.from('delivery_settings').upsert({
+              key: 'deleted_shift_ids',
+              value: JSON.stringify(filteredCloud)
+            });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  return nextList;
+}
+
+// Opción editable: impedir que un repartidor cierre el turno si todavía tiene paradas pendientes o en tránsito
+export function getBlockCloseWithPending() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('delivery_block_close_with_pending') : null;
+    if (raw === null || raw === undefined) return true; // Activo por defecto
+    return raw === 'true' || raw === '1';
+  } catch (_) {
+    return true;
+  }
+}
+
+export async function saveBlockCloseWithPending(enabled) {
+  const valBool = Boolean(enabled);
+  const valStr = valBool ? 'true' : 'false';
+  safeStorageSet('delivery_block_close_with_pending', valStr);
+  if (supabase) {
+    try {
+      const { error } = await supabase.from('delivery_settings').upsert({
+        key: 'block_close_shift_with_pending',
+        value: valStr
+      });
+      if (error) return { success: false, error, enabled: valBool };
+      notifySync();
+    } catch (e) {
+      return { success: false, error: e, enabled: valBool };
+    }
+  }
+  return { success: true, enabled: valBool };
+}
+
 // Cuenta cuántos registros (paradas y turnos) están pendientes de subir a la nube en este dispositivo
 export function getPendingSyncCount() {
   try {
     const delSet = getDeletedTicketIdsSet();
+    const delShiftSet = getDeletedShiftIdsSet();
     const localTickets = JSON.parse(localStorage.getItem('delivery_tickets')) || [];
     const localShifts = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
     const pendingTickets = localTickets.filter(t => t && t._syncStatus === 'pending' && !delSet.has(String(t.id))).length;
-    const pendingShifts = localShifts.filter(s => s && s._syncStatus === 'pending').length;
+    const pendingShifts = localShifts.filter(s => s && s._syncStatus === 'pending' && !delShiftSet.has(String(s.id))).length;
     return pendingTickets + pendingShifts;
   } catch {
     return 0;
@@ -706,22 +874,41 @@ function applyIncomingRealtimeShiftPatch({ shiftsPatch = [], deletedIds = [], re
 
     if (Array.isArray(deletedIds) && deletedIds.length > 0) {
       const delSet = new Set(deletedIds.map(String));
+      registerDeletedShiftIds(Array.from(delSet), false).catch(() => {});
       const beforeLen = current.length;
       current = current.filter(s => s && !delSet.has(String(s.id)));
       if (current.length !== beforeLen) changed = true;
     }
 
+    const globalDeletedShifts = getDeletedShiftIdsSet();
+
     if (Array.isArray(shiftsPatch) && shiftsPatch.length > 0) {
       shiftsPatch.forEach(inc => {
         if (!inc || !inc.furgoId || !inc.date) return;
         const canonicalId = `${inc.furgoId}_${inc.date}`;
+        // Si es un cierre o reapertura explícita, liberar tombstone local previo
+        if (reopened || inc._explicitClose) {
+          globalDeletedShifts.delete(canonicalId);
+        } else if (globalDeletedShifts.has(canonicalId)) {
+          return;
+        }
+        const activeLock = getActiveShiftStatusLock(canonicalId);
         const idx = current.findIndex(s => s && (s.id === canonicalId || (s.furgoId === inc.furgoId && s.date === inc.date)));
         if (idx !== -1) {
           const prev = current[idx];
-          if (prev._syncStatus === 'pending' && inc.status !== 'closed' && !reopened) {
+          // No dejar que un cierre rezagado aplaste una reapertura pendiente local ni un escudo recién abierto
+          if ((prev._syncStatus === 'pending' && prev._pendingType === 'reopen' && !reopened) ||
+              (activeLock && activeLock.status === 'open' && !inc._explicitClose && inc.status === 'closed')) {
             return;
           }
-          const nextStatus = reopened ? 'open' : (inc.status || prev.status || 'open');
+          if (prev._syncStatus === 'pending' && prev._pendingType === 'meta' && !reopened && !inc._explicitClose) {
+            return;
+          }
+          // Solo permitir pasar de 'open' a 'closed' si el broadcast trae un cierre real (closedAt o _explicitClose)
+          let nextStatus = reopened ? 'open' : (inc.status || prev.status || 'open');
+          if (!reopened && prev.status === 'open' && nextStatus === 'closed' && !inc._explicitClose && !inc.closedAt) {
+            nextStatus = 'open';
+          }
           const nextClosedAt = nextStatus === 'closed' ? (inc.closedAt || prev.closedAt || new Date().toISOString()) : null;
           current[idx] = {
             ...prev,
@@ -737,15 +924,24 @@ function applyIncomingRealtimeShiftPatch({ shiftsPatch = [], deletedIds = [], re
             kms: inc.kms !== undefined ? inc.kms : (prev.kms ?? null),
             startKms: inc.startKms !== undefined ? inc.startKms : (prev.startKms ?? null),
             endKms: inc.endKms !== undefined ? inc.endKms : (prev.endKms ?? null),
-            summary: reopened ? null : (inc.summary !== undefined ? inc.summary : (prev.summary || null))
+            summary: reopened || nextStatus !== 'closed' ? null : (inc.summary !== undefined ? inc.summary : (prev.summary || null))
           };
           delete current[idx]._syncStatus;
+          delete current[idx]._pendingType;
           delete current[idx]._explicitMetaEdit;
+          delete current[idx]._explicitClose;
           changed = true;
         } else {
           const cleanInc = { ...inc, id: canonicalId };
+          if (reopened) {
+            cleanInc.status = 'open';
+            cleanInc.closedAt = null;
+            cleanInc.summary = null;
+          }
           delete cleanInc._syncStatus;
+          delete cleanInc._pendingType;
           delete cleanInc._explicitMetaEdit;
+          delete cleanInc._explicitClose;
           current.push(cleanInc);
           changed = true;
         }
@@ -754,96 +950,94 @@ function applyIncomingRealtimeShiftPatch({ shiftsPatch = [], deletedIds = [], re
 
     if (shiftRow && shiftRow.furgo_id && shiftRow.date) {
       const canonicalId = `${shiftRow.furgo_id}_${shiftRow.date}`;
-      const idx = current.findIndex(s => s && (s.id === canonicalId || (s.furgoId === shiftRow.furgo_id && s.date === shiftRow.date)));
-      if (idx !== -1) {
-        const prev = current[idx];
-        if (prev._syncStatus !== 'pending' || shiftRow.status === 'closed') {
-          current[idx] = {
-            ...prev,
+      const isRowReopened = Boolean(reopened) || shiftRow.status === 'open';
+      if (!globalDeletedShifts.has(canonicalId)) {
+        const activeLock = getActiveShiftStatusLock(canonicalId);
+        const idx = current.findIndex(s => s && (s.id === canonicalId || (s.furgoId === shiftRow.furgo_id && s.date === shiftRow.date)));
+        if (idx !== -1) {
+          const prev = current[idx];
+          const lockBlocks = activeLock && activeLock.status !== shiftRow.status;
+          const reopenPendingBlocksClose = prev._syncStatus === 'pending' && prev._pendingType === 'reopen' && shiftRow.status === 'closed';
+          if (!lockBlocks && !reopenPendingBlocksClose) {
+            const shouldApply = prev._syncStatus !== 'pending' || isRowReopened || shiftRow.status === 'closed' || prev._pendingType === 'meta';
+            if (shouldApply) {
+              const keepMetaPending = prev._syncStatus === 'pending' && prev._pendingType === 'meta';
+              const nextObj = {
+                ...prev,
+                id: canonicalId,
+                furgoId: shiftRow.furgo_id,
+                date: shiftRow.date,
+                status: shiftRow.status || prev.status || 'open',
+                openedAt: shiftRow.opened_at !== undefined ? shiftRow.opened_at : (prev.openedAt || null),
+                closedAt: shiftRow.status === 'closed' ? (shiftRow.closed_at || prev.closedAt || new Date().toISOString()) : null,
+                ...(shiftRow.status !== 'closed' ? { summary: null } : {}),
+                createdBy: shiftRow.created_by || prev.createdBy || 'admin'
+              };
+              if (!keepMetaPending) {
+                delete nextObj._syncStatus;
+                delete nextObj._pendingType;
+              }
+              current[idx] = nextObj;
+              changed = true;
+            }
+          }
+        } else {
+          const activeLock = getActiveShiftStatusLock(canonicalId);
+          current.push({
             id: canonicalId,
             furgoId: shiftRow.furgo_id,
             date: shiftRow.date,
-            status: shiftRow.status || prev.status || 'open',
-            openedAt: shiftRow.opened_at !== undefined ? shiftRow.opened_at : (prev.openedAt || null),
-            closedAt: shiftRow.status === 'closed' ? (shiftRow.closed_at || prev.closedAt || new Date().toISOString()) : null,
-            ...(shiftRow.status !== 'closed' ? { summary: null } : {}),
-            createdBy: shiftRow.created_by || prev.createdBy || 'admin'
-          };
+            status: activeLock ? activeLock.status : (shiftRow.status || 'open'),
+            openedAt: shiftRow.opened_at || null,
+            closedAt: (activeLock ? activeLock.status : shiftRow.status) === 'closed' ? (shiftRow.closed_at || null) : null,
+            createdBy: shiftRow.created_by || 'admin',
+            helper: '',
+            helper2: '',
+            matricula: '',
+            customDriver: '',
+            observations: '',
+            routeName: '',
+            kms: null,
+            startKms: null,
+            endKms: null,
+            summary: null
+          });
           changed = true;
         }
-      } else {
-        current.push({
-          id: canonicalId,
-          furgoId: shiftRow.furgo_id,
-          date: shiftRow.date,
-          status: shiftRow.status || 'open',
-          openedAt: shiftRow.opened_at || null,
-          closedAt: shiftRow.closed_at || null,
-          createdBy: shiftRow.created_by || 'admin',
-          helper: '',
-          helper2: '',
-          matricula: '',
-          customDriver: '',
-          observations: '',
-          routeName: '',
-          kms: null,
-          startKms: null,
-          endKms: null,
-          summary: null
-        });
-        changed = true;
       }
     }
 
     if (metaKey && metaKey.startsWith('shift_meta_') && metaValue) {
       const targetId = metaKey.substring('shift_meta_'.length);
-      let parsedMeta = null;
-      try { parsedMeta = typeof metaValue === 'string' ? JSON.parse(metaValue) : metaValue; } catch (_) {}
-      if (parsedMeta && typeof parsedMeta === 'object') {
-        const idx = current.findIndex(s => s && s.id === targetId);
-        if (idx !== -1) {
-          const prev = current[idx];
-          if (prev._syncStatus !== 'pending') {
-            current[idx] = {
-              ...prev,
-              helper: parsedMeta.helper !== undefined ? parsedMeta.helper : (prev.helper || ''),
-              helper2: parsedMeta.helper2 !== undefined ? parsedMeta.helper2 : (prev.helper2 || ''),
-              matricula: parsedMeta.matricula !== undefined ? parsedMeta.matricula : (prev.matricula || ''),
-              customDriver: parsedMeta.customDriver !== undefined ? parsedMeta.customDriver : (prev.customDriver || ''),
-              observations: parsedMeta.observations !== undefined ? parsedMeta.observations : (prev.observations || ''),
-              routeName: parsedMeta.routeName !== undefined ? parsedMeta.routeName : (prev.routeName || ''),
-              kms: parsedMeta.kms !== undefined ? parsedMeta.kms : (prev.kms ?? null),
-              startKms: parsedMeta.startKms !== undefined ? parsedMeta.startKms : (prev.startKms ?? null),
-              endKms: parsedMeta.endKms !== undefined ? parsedMeta.endKms : (prev.endKms ?? null),
-              summary: parsedMeta.summary !== undefined ? parsedMeta.summary : (prev.summary || null)
-            };
-            changed = true;
+      if (!globalDeletedShifts.has(targetId)) {
+        let parsedMeta = null;
+        try { parsedMeta = typeof metaValue === 'string' ? JSON.parse(metaValue) : metaValue; } catch (_) {}
+        if (parsedMeta && typeof parsedMeta === 'object') {
+          const idx = current.findIndex(s => s && s.id === targetId);
+          if (idx !== -1) {
+            const prev = current[idx];
+            if (prev._syncStatus !== 'pending') {
+              current[idx] = {
+                ...prev,
+                helper: parsedMeta.helper !== undefined ? parsedMeta.helper : (prev.helper || ''),
+                helper2: parsedMeta.helper2 !== undefined ? parsedMeta.helper2 : (prev.helper2 || ''),
+                matricula: parsedMeta.matricula !== undefined ? parsedMeta.matricula : (prev.matricula || ''),
+                customDriver: parsedMeta.customDriver !== undefined ? parsedMeta.customDriver : (prev.customDriver || ''),
+                observations: parsedMeta.observations !== undefined ? parsedMeta.observations : (prev.observations || ''),
+                routeName: parsedMeta.routeName !== undefined ? parsedMeta.routeName : (prev.routeName || ''),
+                kms: parsedMeta.kms !== undefined ? parsedMeta.kms : (prev.kms ?? null),
+                startKms: parsedMeta.startKms !== undefined ? parsedMeta.startKms : (prev.startKms ?? null),
+                endKms: parsedMeta.endKms !== undefined ? parsedMeta.endKms : (prev.endKms ?? null),
+                summary: prev.status === 'closed' ? (parsedMeta.summary !== undefined ? parsedMeta.summary : (prev.summary || null)) : null,
+                ...(parsedMeta.closedBy !== undefined ? { closedBy: parsedMeta.closedBy } : {}),
+                ...(parsedMeta.reopenedBy !== undefined ? { reopenedBy: parsedMeta.reopenedBy } : {}),
+                ...(parsedMeta.reopenedAt !== undefined ? { reopenedAt: parsedMeta.reopenedAt } : {}),
+                ...(parsedMeta.statusUpdatedAt !== undefined ? { statusUpdatedAt: parsedMeta.statusUpdatedAt } : {})
+              };
+              changed = true;
+            }
           }
-        } else {
-          // Extraer furgoId y date del ID canónico `${furgoId}_${YYYY-MM-DD}`
-          const match = targetId.match(/^(.+)_(\d{4}-\d{2}-\d{2})$/);
-          if (match) {
-            current.push({
-              id: targetId,
-              furgoId: match[1],
-              date: match[2],
-              status: 'open',
-              openedAt: new Date().toISOString(),
-              closedAt: null,
-              createdBy: 'driver',
-              helper: parsedMeta.helper || '',
-              helper2: parsedMeta.helper2 || '',
-              matricula: parsedMeta.matricula || '',
-              customDriver: parsedMeta.customDriver || '',
-              observations: parsedMeta.observations || '',
-              routeName: parsedMeta.routeName || '',
-              kms: parsedMeta.kms ?? null,
-              startKms: parsedMeta.startKms ?? null,
-              endKms: parsedMeta.endKms ?? null,
-              summary: parsedMeta.summary || null
-            });
-            changed = true;
-          }
+          // Nota v335: no creamos un turno nuevo fantasma solo por recibir un shift_meta_* sin fila en delivery_shifts
         }
       }
     }
@@ -1058,6 +1252,27 @@ export function setupRealtimeChannel() {
             } catch (e) {}
             return;
           }
+          if (record.key === 'deleted_shift_ids' && record.value) {
+            try {
+              const incomingDeletedShifts = JSON.parse(record.value || '[]');
+              if (Array.isArray(incomingDeletedShifts)) {
+                safeStorageSet('delivery_deleted_shifts', JSON.stringify(incomingDeletedShifts.map(String).filter(Boolean).slice(-MAX_DELETED_SHIFT_TOMBSTONES)));
+                if (incomingDeletedShifts.length > 0) {
+                  applyIncomingRealtimeShiftPatch({ deletedIds: incomingDeletedShifts });
+                } else {
+                  notifySync();
+                }
+              }
+            } catch (e) {}
+            return;
+          }
+          if (record.key === 'block_close_shift_with_pending' && record.value !== undefined) {
+            try {
+              safeStorageSet('delivery_block_close_with_pending', String(record.value));
+              notifySync();
+            } catch (e) {}
+            return;
+          }
           if (record.key && (record.key === 'fixed_rate_logs' || record.key.startsWith('fixed_rate_logs_'))) {
             try {
               const myAdminId = getActiveAdminId();
@@ -1113,7 +1328,9 @@ export function setupRealtimeChannel() {
         }
         if (payload.table === 'delivery_shifts') {
           if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
-            applyIncomingRealtimeShiftPatch({ deletedIds: [String(payload.old.id)] });
+            const delId = String(payload.old.id);
+            registerDeletedShiftIds([delId], false).catch(() => {});
+            applyIncomingRealtimeShiftPatch({ deletedIds: [delId] });
           } else if (payload.new) {
             applyIncomingRealtimeShiftPatch({
               shiftRow: payload.new,
@@ -1401,10 +1618,11 @@ export async function initializeSupabaseTables() {
       }
     }
 
-    // 4. Check if shifts are empty, seed from local
-    const { data: cloudShifts } = await supabase.from('delivery_shifts').select('id');
-    if (!cloudShifts || cloudShifts.length === 0) {
-      const localShifts = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
+    // 4. Check if shifts are empty, seed from local (nunca si hubo error de lectura en Supabase)
+    const { data: cloudShifts, error: cloudShiftsErr } = await supabase.from('delivery_shifts').select('id').limit(1);
+    if (!cloudShiftsErr && (!cloudShifts || cloudShifts.length === 0)) {
+      const delShiftSet = getDeletedShiftIdsSet();
+      const localShifts = (JSON.parse(localStorage.getItem('delivery_shifts')) || []).filter(s => s && !delShiftSet.has(String(s.id)));
       if (localShifts.length > 0) {
         const formatted = localShifts.map(s => ({
           id: s.id,
@@ -1476,8 +1694,28 @@ export function normalizeAndDeduplicateShifts(shiftsArray) {
       return;
     }
 
-    const isClosed = existing.status === 'closed' || s.status === 'closed';
-    const closedSource = s.status === 'closed' ? s : (existing.status === 'closed' ? existing : null);
+    // v335: NO dar prioridad ciega a 'closed' si la otra copia es una reapertura pendiente o más reciente por statusUpdatedAt
+    const sIsReopenPending = s._syncStatus === 'pending' && s._pendingType === 'reopen';
+    const eIsReopenPending = existing._syncStatus === 'pending' && existing._pendingType === 'reopen';
+    let isClosed = false;
+    let closedSource = null;
+    if (sIsReopenPending || eIsReopenPending) {
+      isClosed = false;
+    } else if (existing.statusUpdatedAt && s.statusUpdatedAt && existing.statusUpdatedAt !== s.statusUpdatedAt) {
+      const newer = s.statusUpdatedAt > existing.statusUpdatedAt ? s : existing;
+      isClosed = newer.status === 'closed';
+      closedSource = isClosed ? newer : null;
+    } else {
+      isClosed = existing.status === 'closed' || s.status === 'closed';
+      closedSource = s.status === 'closed' ? s : (existing.status === 'closed' ? existing : null);
+    }
+
+    const mergedPending = existing._syncStatus === 'pending' || s._syncStatus === 'pending';
+    const mergedPendingType = sIsReopenPending || eIsReopenPending
+      ? 'reopen'
+      : (s._pendingType === 'close' || existing._pendingType === 'close')
+        ? 'close'
+        : (s._pendingType || existing._pendingType || undefined);
 
     byCanonicalId.set(canonicalId, {
       ...existing,
@@ -1485,9 +1723,15 @@ export function normalizeAndDeduplicateShifts(shiftsArray) {
       id: canonicalId,
       furgoId: s.furgoId,
       date: s.date,
-      status: isClosed ? 'closed' : (s.status || existing.status || 'open'),
+      status: isClosed ? 'closed' : (s.status === 'open' || existing.status === 'open' ? 'open' : (s.status || existing.status || 'open')),
       openedAt: s.openedAt || existing.openedAt || null,
       closedAt: isClosed ? (closedSource?.closedAt || s.closedAt || existing.closedAt || null) : null,
+      closedBy: isClosed ? (closedSource?.closedBy || s.closedBy || existing.closedBy || '') : (s.closedBy || existing.closedBy || ''),
+      reopenedBy: s.reopenedBy || existing.reopenedBy || '',
+      reopenedAt: s.reopenedAt || existing.reopenedAt || null,
+      statusUpdatedAt: (s.statusUpdatedAt && existing.statusUpdatedAt)
+        ? (s.statusUpdatedAt >= existing.statusUpdatedAt ? s.statusUpdatedAt : existing.statusUpdatedAt)
+        : (s.statusUpdatedAt || existing.statusUpdatedAt || null),
       customDriver: s.customDriver || existing.customDriver || '',
       matricula: s.matricula || existing.matricula || '',
       helper: s.helper || existing.helper || '',
@@ -1497,9 +1741,10 @@ export function normalizeAndDeduplicateShifts(shiftsArray) {
       kms: s.kms ?? existing.kms ?? null,
       startKms: s.startKms ?? existing.startKms ?? null,
       endKms: s.endKms ?? existing.endKms ?? null,
-      summary: (closedSource && closedSource.summary) || s.summary || existing.summary || null,
+      summary: isClosed ? ((closedSource && closedSource.summary) || s.summary || existing.summary || null) : null,
       createdBy: s.createdBy || existing.createdBy || 'admin',
-      ...((existing._syncStatus === 'pending' || s._syncStatus === 'pending') ? { _syncStatus: 'pending' } : {})
+      ...(mergedPending ? { _syncStatus: 'pending' } : {}),
+      ...(mergedPending && mergedPendingType ? { _pendingType: mergedPendingType } : {})
     });
   });
 
@@ -1532,6 +1777,7 @@ export async function syncShiftsFromCloud(retriesLeft = 2) {
   }
   isShiftsQuickSyncing = true;
   shiftsQuickSyncStartedAt = Date.now();
+  const startWriteGen = localWriteGeneration;
   try {
     const fetchAllShiftRows = async () => {
       let rows = [];
@@ -1579,20 +1825,29 @@ export async function syncShiftsFromCloud(retriesLeft = 2) {
       supabase
         .from('delivery_settings')
         .select('key, value')
-        .or(`key.eq.fleet_daily_logs_${adminId},key.like.route_kms_%`)
+        .or(`key.eq.fleet_daily_logs_${adminId},key.eq.deleted_shift_ids,key.eq.block_close_shift_with_pending,key.like.route_kms_%`)
         .limit(1000)
     ]);
 
     if (extraSettingsRes && Array.isArray(extraSettingsRes.data)) {
-      extraSettingsRes.data.forEach(s => {
-        if (!s || !s.key) return;
-        if (s.key === `fleet_daily_logs_${adminId}` && s.value) {
+      for (const s of extraSettingsRes.data) {
+        if (!s || !s.key) continue;
+        if (s.key === 'deleted_shift_ids' && s.value) {
+          try {
+            const parsed = JSON.parse(s.value);
+            if (Array.isArray(parsed)) {
+              safeStorageSet('delivery_deleted_shifts', JSON.stringify(parsed.map(String).filter(Boolean).slice(-MAX_DELETED_SHIFT_TOMBSTONES)));
+            }
+          } catch (_) {}
+        } else if (s.key === 'block_close_shift_with_pending' && s.value !== undefined) {
+          safeStorageSet('delivery_block_close_with_pending', String(s.value));
+        } else if (s.key === `fleet_daily_logs_${adminId}` && s.value) {
           safeStorageSet(`delivery_${s.key}`, s.value);
           safeStorageSet('delivery_fleet_daily_logs', s.value);
         } else if (s.key.startsWith('route_kms_') && s.value !== undefined && s.value !== null) {
           safeStorageSet(`delivery_${s.key}`, s.value);
         }
-      });
+      }
     }
 
     if (Array.isArray(shifts)) {
@@ -1631,9 +1886,13 @@ export async function syncShiftsFromCloud(retriesLeft = 2) {
           date: s.date,
           status: s.status,
           openedAt: s.opened_at,
-          closedAt: s.closed_at,
+          closedAt: s.status === 'closed' ? s.closed_at : null,
+          closedBy: meta.closedBy || '',
+          reopenedBy: meta.reopenedBy || '',
+          reopenedAt: meta.reopenedAt || null,
+          statusUpdatedAt: meta.statusUpdatedAt || null,
           routeName: meta.routeName || '',
-          summary: meta.summary || null,
+          summary: s.status === 'closed' ? (meta.summary || null) : null,
           createdBy: s.created_by || 'admin',
           helper: meta.helper || '',
           helper2: meta.helper2 || '',
@@ -1647,45 +1906,61 @@ export async function syncShiftsFromCloud(retriesLeft = 2) {
       });
 
       const cloudShifts = normalizeAndDeduplicateShifts(rawCloudShifts);
-      let deletedShiftIds = [];
-      try {
-        deletedShiftIds = JSON.parse(localStorage.getItem('delivery_deleted_shifts')) || [];
-      } catch (_) {}
+      const deletedShiftSet = getDeletedShiftIdsSet();
 
-      const filteredCloudShifts = cloudShifts.filter(s => {
-        if (!s) return false;
-        if (s.status === 'closed' || s.closedAt || s.openedAt) return true;
-        return !deletedShiftIds.includes(s.id);
-      });
+      // v335: filtrar también turnos cerrados que estén en deleted_shift_ids (sin excepción)
+      const filteredCloudShifts = cloudShifts.filter(s => s && !deletedShiftSet.has(String(s.id)));
 
       const mergedShifts = [...filteredCloudShifts];
-      const pendingLocalShifts = localExisting.filter(s => s && s._syncStatus === 'pending');
+      const pendingLocalShifts = localExisting.filter(s => s && s._syncStatus === 'pending' && !deletedShiftSet.has(String(s.id)));
       pendingLocalShifts.forEach(localS => {
         const cloudIdx = mergedShifts.findIndex(cs => cs.id === localS.id);
+        const pType = localS._pendingType || 'meta';
         if (cloudIdx !== -1) {
           const cloud = mergedShifts[cloudIdx];
-          const effectiveStatus = (cloud.status === 'closed') ? 'closed' : localS.status;
-          const effectiveClosedAt = (cloud.status === 'closed') ? (cloud.closedAt || localS.closedAt) : localS.closedAt;
-          mergedShifts[cloudIdx] = {
-            ...cloud,
-            ...localS,
-            status: effectiveStatus,
-            closedAt: effectiveClosedAt
-          };
-        } else {
-          mergedShifts.push(localS);
+          if (pType === 'reopen') {
+            mergedShifts[cloudIdx] = {
+              ...cloud,
+              ...localS,
+              status: 'open',
+              closedAt: null,
+              summary: null,
+              _syncStatus: 'pending',
+              _pendingType: 'reopen'
+            };
+          } else if (pType === 'close') {
+            if (cloud.status === 'closed') {
+              const { _syncStatus, _pendingType, ...cleanCloud } = { ...localS, ...cloud };
+              mergedShifts[cloudIdx] = cleanCloud;
+            } else {
+              mergedShifts[cloudIdx] = { ...cloud, ...localS, _syncStatus: 'pending', _pendingType: 'close' };
+            }
+          } else {
+            // Edición de metadatos pendiente: respetar SIEMPRE el status y closedAt de la nube
+            mergedShifts[cloudIdx] = {
+              ...cloud,
+              ...localS,
+              status: cloud.status,
+              closedAt: cloud.status === 'closed' ? cloud.closedAt : null,
+              summary: cloud.status === 'closed' ? (localS.summary || cloud.summary || null) : null,
+              _syncStatus: 'pending',
+              _pendingType: 'meta'
+            };
+          }
+        } else if (pType === 'reopen' || (pType === 'meta' && localS.status !== 'closed')) {
+          mergedShifts.push({ ...localS, _pendingType: pType });
         }
       });
 
       localExisting.forEach(localS => {
-        if (!localS || localS._syncStatus === 'pending') return;
+        if (!localS || localS._syncStatus === 'pending' || deletedShiftSet.has(String(localS.id))) return;
         const cloudIdx = mergedShifts.findIndex(cs => cs.id === localS.id);
         if (cloudIdx !== -1) {
           const cloud = mergedShifts[cloudIdx];
           mergedShifts[cloudIdx] = {
             ...cloud,
             status: cloud.status,
-            closedAt: cloud.closedAt,
+            closedAt: cloud.status === 'closed' ? cloud.closedAt : null,
             customDriver: cloud.customDriver || localS.customDriver || '',
             matricula: cloud.matricula || localS.matricula || '',
             helper: cloud.helper || localS.helper || '',
@@ -1700,7 +1975,26 @@ export async function syncShiftsFromCloud(retriesLeft = 2) {
         }
       });
 
-      const finalMergedStr = JSON.stringify(normalizeAndDeduplicateShifts(mergedShifts));
+      // Aplicar escudo temporal de 45s para reaperturas/cierres locales recientes
+      const shieldedShifts = mergedShifts.map(s => {
+        const lock = getActiveShiftStatusLock(s.id);
+        if (lock && s.status !== lock.status) {
+          return {
+            ...s,
+            status: lock.status,
+            closedAt: lock.status === 'closed' ? (s.closedAt || lock.statusUpdatedAt) : null,
+            summary: lock.status === 'closed' ? s.summary : null
+          };
+        }
+        return s;
+      });
+
+      // Si ocurrió una escritura local (reopen/close/delete/save) mientras bajaban datos, no pisar
+      if (localWriteGeneration !== startWriteGen || isSaving > 0) {
+        return false;
+      }
+
+      const finalMergedStr = JSON.stringify(normalizeAndDeduplicateShifts(shieldedShifts));
       const prevRawStr = localStorage.getItem('delivery_shifts') || '';
       if (finalMergedStr !== prevRawStr) {
         safeStorageSet('delivery_shifts', finalMergedStr);
@@ -1739,6 +2033,7 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
   isCloudSyncRunning = true;
   cloudSyncStartedAt = Date.now();
   const mySyncToken = ++activeSyncToken;
+  const startShiftWriteGen = localWriteGeneration;
   try {
     // 0. Pull settings FIRST para conocer inmediatamente la lista global de paradas eliminadas
     // (deleted_ticket_ids) antes de empujar ningún cambio pendiente local a la nube.
@@ -1774,6 +2069,19 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
             await registerDeletedTicketIds(cloudDeletedIds, false);
           }
         } catch (_) {}
+      }
+      const deletedShiftsRow = settings.find(s => s && s.key === 'deleted_shift_ids');
+      if (deletedShiftsRow && deletedShiftsRow.value) {
+        try {
+          const cloudDeletedShifts = JSON.parse(deletedShiftsRow.value);
+          if (Array.isArray(cloudDeletedShifts)) {
+            safeStorageSet('delivery_deleted_shifts', JSON.stringify(cloudDeletedShifts.map(String).filter(Boolean).slice(-MAX_DELETED_SHIFT_TOMBSTONES)));
+          }
+        } catch (_) {}
+      }
+      const blockCloseRow = settings.find(s => s && s.key === 'block_close_shift_with_pending');
+      if (blockCloseRow && blockCloseRow.value !== undefined) {
+        safeStorageSet('delivery_block_close_with_pending', String(blockCloseRow.value));
       }
     }
 
@@ -1970,53 +2278,170 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
       }
     }
 
-    try {
-      const rawLocalShifts = normalizeAndDeduplicateShifts(JSON.parse(localStorage.getItem('delivery_shifts')) || []);
-      const localPendingShifts = rawLocalShifts.filter(s => s && s._syncStatus === 'pending');
-      if (localPendingShifts.length > 0) {
-        const basicPendingShifts = localPendingShifts.map(s => ({
-          id: `${s.furgoId}_${s.date}`,
-          furgo_id: s.furgoId,
-          date: s.date,
-          status: s.status,
-          opened_at: s.openedAt || null,
-          closed_at: s.closedAt || null,
-          created_by: s.createdBy || 'admin'
-        }));
-        const { error: pushShiftsErr } = await supabase.from('delivery_shifts').upsert(basicPendingShifts);
-        if (!pushShiftsErr) {
-          const metaPendingRows = localPendingShifts.map(s => ({
-            key: `shift_meta_${s.furgoId}_${s.date}`,
-            value: JSON.stringify({
-              helper: s.helper || '',
-              helper2: s.helper2 || '',
-              matricula: s.matricula || '',
-              customDriver: s.customDriver || '',
-              observations: s.observations || '',
-              routeName: s.routeName || '',
-              kms: s.kms || null,
-              startKms: s.startKms || null,
-              endKms: s.endKms || null,
-              summary: s.summary || null
-            })
-          }));
-          if (metaPendingRows.length > 0) {
-            await supabase.from('delivery_settings').upsert(metaPendingRows);
+    // Paso 0b de turnos (v335): protegido con isSaving, mySyncToken, deleted_shift_ids y separación de _pendingType.
+    // Una edición de metadatos ('meta') NUNCA sobrescribe el status en delivery_shifts ni resucita un turno borrado.
+    if (!errSettings && mySyncToken === activeSyncToken) {
+      isSaving++;
+      try {
+        const delShiftSetForPush = getDeletedShiftIdsSet();
+        const rawLocalShifts = normalizeAndDeduplicateShifts(JSON.parse(localStorage.getItem('delivery_shifts')) || []);
+        const localPendingShifts = rawLocalShifts.filter(s => s && s._syncStatus === 'pending' && !delShiftSetForPush.has(String(s.id)));
+        if (localPendingShifts.length > 0) {
+          const pendingIds = localPendingShifts.map(s => `${s.furgoId}_${s.date}`);
+          const { data: remoteRows, error: remoteShiftsErr } = await supabase
+            .from('delivery_shifts')
+            .select('id, status, opened_at, closed_at, created_by')
+            .in('id', pendingIds);
+          if (remoteShiftsErr) {
+            throw remoteShiftsErr;
           }
-          const savedShiftIds = new Set(localPendingShifts.map(s => `${s.furgoId}_${s.date}`));
-          const cleanedShifts = rawLocalShifts.map(s => {
-            if (s && savedShiftIds.has(s.id) && s._syncStatus === 'pending') {
-              const { _syncStatus, ...rest } = s;
-              return rest;
+          const remoteMap = new Map((remoteRows || []).map(r => [r.id, r]));
+
+          const statusUpsertRows = [];
+          const newMetaInsertRows = [];
+          const metaPendingRows = [];
+          const uploadedIds = new Set();
+
+          for (const s of localPendingShifts) {
+            const cid = `${s.furgoId}_${s.date}`;
+            const pType = s._pendingType || 'meta';
+            const remote = remoteMap.get(cid);
+
+            if (pType === 'reopen') {
+              statusUpsertRows.push({
+                id: cid,
+                furgo_id: s.furgoId,
+                date: s.date,
+                status: 'open',
+                opened_at: remote?.opened_at || s.openedAt || null,
+                closed_at: null,
+                created_by: remote?.created_by || s.createdBy || getCurrentActorLabel()
+              });
+              metaPendingRows.push({
+                key: `shift_meta_${cid}`,
+                value: JSON.stringify({
+                  helper: s.helper || '',
+                  helper2: s.helper2 || '',
+                  matricula: s.matricula || '',
+                  customDriver: s.customDriver || '',
+                  observations: s.observations || '',
+                  routeName: s.routeName || '',
+                  kms: s.kms ?? null,
+                  startKms: s.startKms ?? null,
+                  endKms: s.endKms ?? null,
+                  summary: null,
+                  reopenedBy: s.reopenedBy || getCurrentActorLabel(),
+                  reopenedAt: s.reopenedAt || new Date().toISOString(),
+                  statusUpdatedAt: s.statusUpdatedAt || new Date().toISOString()
+                })
+              });
+              uploadedIds.add(cid);
+            } else if (pType === 'close') {
+              // Solo subir si la nube no está cerrada y no hubo una reapertura más reciente
+              if (!remote || remote.status !== 'closed') {
+                statusUpsertRows.push({
+                  id: cid,
+                  furgo_id: s.furgoId,
+                  date: s.date,
+                  status: 'closed',
+                  opened_at: remote?.opened_at || s.openedAt || null,
+                  closed_at: s.closedAt || new Date().toISOString(),
+                  created_by: remote?.created_by || s.createdBy || getCurrentActorLabel()
+                });
+              }
+              metaPendingRows.push({
+                key: `shift_meta_${cid}`,
+                value: JSON.stringify({
+                  helper: s.helper || '',
+                  helper2: s.helper2 || '',
+                  matricula: s.matricula || '',
+                  customDriver: s.customDriver || '',
+                  observations: s.observations || '',
+                  routeName: s.routeName || '',
+                  kms: s.kms ?? null,
+                  startKms: s.startKms ?? null,
+                  endKms: s.endKms ?? null,
+                  summary: s.summary || null,
+                  closedBy: s.closedBy || getCurrentActorLabel(),
+                  statusUpdatedAt: s.statusUpdatedAt || new Date().toISOString()
+                })
+              });
+              uploadedIds.add(cid);
+            } else {
+              // Solo metadatos ('meta'): si el turno NO existe en la nube y aquí estaba closed, fue borrado -> NO resucitar
+              if (!remote && s.status === 'closed') {
+                uploadedIds.add(cid); // descartar pending obsoleto
+                continue;
+              }
+              if (!remote) {
+                newMetaInsertRows.push({
+                  id: cid,
+                  furgo_id: s.furgoId,
+                  date: s.date,
+                  status: 'open',
+                  opened_at: s.openedAt || new Date().toISOString(),
+                  closed_at: null,
+                  created_by: s.createdBy || getCurrentActorLabel()
+                });
+              }
+              metaPendingRows.push({
+                key: `shift_meta_${cid}`,
+                value: JSON.stringify({
+                  helper: s.helper || '',
+                  helper2: s.helper2 || '',
+                  matricula: s.matricula || '',
+                  customDriver: s.customDriver || '',
+                  observations: s.observations || '',
+                  routeName: s.routeName || '',
+                  kms: s.kms ?? null,
+                  startKms: s.startKms ?? null,
+                  endKms: s.endKms ?? null,
+                  summary: (remote ? remote.status === 'closed' : false) ? (s.summary || null) : null,
+                  ...(s.closedBy ? { closedBy: s.closedBy } : {}),
+                  ...(s.reopenedBy ? { reopenedBy: s.reopenedBy } : {}),
+                  ...(s.reopenedAt ? { reopenedAt: s.reopenedAt } : {}),
+                  ...(s.statusUpdatedAt ? { statusUpdatedAt: s.statusUpdatedAt } : {})
+                })
+              });
+              uploadedIds.add(cid);
             }
-            return s;
-          });
-          safeStorageSet('delivery_shifts', JSON.stringify(cleanedShifts));
-          broadcastRealtimeEvent('shifts_updated', { timestamp: Date.now(), shiftIds: Array.from(savedShiftIds) });
+          }
+
+          let pushOk = true;
+          if (metaPendingRows.length > 0) {
+            const { error: metaErr } = await supabase.from('delivery_settings').upsert(metaPendingRows);
+            if (metaErr) pushOk = false;
+          }
+          if (pushOk && newMetaInsertRows.length > 0) {
+            const { error: insertMetaShiftsErr } = await supabase
+              .from('delivery_shifts')
+              .upsert(newMetaInsertRows, { onConflict: 'id', ignoreDuplicates: true });
+            if (insertMetaShiftsErr) pushOk = false;
+          }
+          if (pushOk && statusUpsertRows.length > 0) {
+            const { error: pushShiftsErr } = await supabase.from('delivery_shifts').upsert(statusUpsertRows);
+            if (pushShiftsErr) pushOk = false;
+          }
+
+          if (pushOk && uploadedIds.size > 0) {
+            // Releer localStorage FRESCO antes de limpiar _syncStatus para no pisar eventos Realtime en vuelo
+            const freshLocal = normalizeAndDeduplicateShifts(JSON.parse(localStorage.getItem('delivery_shifts')) || []);
+            const cleanedShifts = freshLocal.map(s => {
+              if (s && uploadedIds.has(s.id) && s._syncStatus === 'pending') {
+                const { _syncStatus, _pendingType, ...rest } = s;
+                return rest;
+              }
+              return s;
+            });
+            safeStorageSet('delivery_shifts', JSON.stringify(cleanedShifts));
+            broadcastRealtimeEvent('shifts_updated', { timestamp: Date.now(), shiftIds: Array.from(uploadedIds) });
+          }
         }
+      } catch (pushSErr) {
+        console.warn("Aviso al reintentar subida de turnos pendientes:", pushSErr);
+      } finally {
+        isSaving = Math.max(0, isSaving - 1);
       }
-    } catch (pushSErr) {
-      console.warn("Aviso al reintentar subida de turnos pendientes:", pushSErr);
     }
 
     // Pull Users
@@ -2455,19 +2880,28 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
         localExisting = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
       } catch (e) {}
 
-      // Refrescar shift_meta_% justo al lado de delivery_shifts si pasó tiempo descargando tickets,
-      // evitando cruzar un turno recién cerrado con metadatos viejos del inicio del ciclo.
+      // Refrescar shift_meta_% paginado (v335: sin límite fijo de 1000) si pasó tiempo descargando tickets
       let freshMetaMap = null;
       if (includeTickets) {
         try {
-          const { data: freshMetas } = await supabase
-            .from('delivery_settings')
-            .select('key, value')
-            .like('key', 'shift_meta_%')
-            .limit(1000);
-          if (Array.isArray(freshMetas) && freshMetas.length > 0) {
+          let allFreshMetas = [];
+          let mFrom = 0;
+          const mPageSize = 1000;
+          while (true) {
+            const { data: freshPage, error: freshErr } = await supabase
+              .from('delivery_settings')
+              .select('key, value')
+              .like('key', 'shift_meta_%')
+              .order('key', { ascending: true })
+              .range(mFrom, mFrom + mPageSize - 1);
+            if (freshErr || !freshPage || freshPage.length === 0) break;
+            allFreshMetas = allFreshMetas.concat(freshPage);
+            if (freshPage.length < mPageSize) break;
+            mFrom += mPageSize;
+          }
+          if (allFreshMetas.length > 0) {
             freshMetaMap = new Map();
-            freshMetas.forEach(m => { if (m && m.key) freshMetaMap.set(m.key, m.value); });
+            allFreshMetas.forEach(m => { if (m && m.key) freshMetaMap.set(m.key, m.value); });
           }
         } catch (_) {}
       }
@@ -2505,18 +2939,22 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
           date: s.date,
           status: s.status,
           openedAt: s.opened_at,
-          closedAt: s.closed_at,
+          closedAt: s.status === 'closed' ? s.closed_at : null,
+          closedBy: meta.closedBy || '',
+          reopenedBy: meta.reopenedBy || '',
+          reopenedAt: meta.reopenedAt || null,
+          statusUpdatedAt: meta.statusUpdatedAt || null,
           routeName: meta.routeName || '',
-          summary: meta.summary || null,
+          summary: s.status === 'closed' ? (meta.summary || null) : null,
           createdBy: s.created_by || 'admin',
           helper: meta.helper || '',
           helper2: meta.helper2 || '',
           matricula: meta.matricula || '',
           customDriver: meta.customDriver || '',
           observations: meta.observations || '',
-          kms: meta.kms || null,
-          startKms: meta.startKms || null,
-          endKms: meta.endKms || null
+          kms: meta.kms ?? null,
+          startKms: meta.startKms ?? null,
+          endKms: meta.endKms ?? null
         };
       });
 
@@ -2531,94 +2969,102 @@ export async function syncFromCloud(includeTickets = true, retriesLeft = 3) {
         secureDelete('delivery_shifts', straySyntheticShiftIds).catch(() => {});
       }
 
-      // Fix: los turnos borrados (deletePlannedShift/resetMonthlyShifts) no dejaban
-      // ningún rastro local, así que si el borrado remoto fallaba o llegaba tarde,
-      // el turno "borrado" volvía a aparecer solo en el siguiente sync. Se aplica
-      // ahora el mismo tombstone que ya usan los tickets.
-      let deletedShiftIds = [];
-      try {
-        deletedShiftIds = JSON.parse(localStorage.getItem('delivery_deleted_shifts')) || [];
-      } catch (e) {}
+      const deletedShiftSet = getDeletedShiftIdsSet();
 
-      // Fix: mismo motivo que el reintento de borrado de tickets — si el borrado
-      // remoto de un turno falló una vez, nunca se reintentaba automáticamente.
-      // Pero NUNCA borrar turnos que estén cerrados o con actividad real trabajada.
+      // Reintentar borrado remoto de cualquier turno aún presente en Supabase que esté en deleted_shift_ids
       const stillPendingDeleteShiftIds = cloudShifts
-        .filter(s => s && deletedShiftIds.includes(s.id) && s.status !== 'closed' && !s.closedAt && !s.openedAt)
+        .filter(s => s && deletedShiftSet.has(String(s.id)))
         .map(s => s.id);
       if (stillPendingDeleteShiftIds.length > 0) {
-        secureDelete('delivery_shifts', stillPendingDeleteShiftIds).then(({ error }) => {
-          if (error) {
-            console.error("Error reintentando borrado remoto pendiente de turnos:", error);
-          } else {
-            try {
-              const current = JSON.parse(localStorage.getItem('delivery_deleted_shifts')) || [];
-              safeStorageSet('delivery_deleted_shifts', JSON.stringify(current.filter(id => !stillPendingDeleteShiftIds.includes(id))));
-            } catch (e) {}
-          }
-        });
+        secureDelete('delivery_shifts', stillPendingDeleteShiftIds).catch(() => {});
       }
 
-      // Un turno que ya fue trabajado/cerrado (status === 'closed' o con horas) NUNCA debe ser ocultado por una marca de borrado antigua
-      const filteredCloudShifts = cloudShifts.filter(s => {
-        if (!s) return false;
-        if (s.status === 'closed' || s.closedAt || s.openedAt) return true;
-        return !deletedShiftIds.includes(s.id);
-      });
+      // v335: excluir estrictamente cualquier turno en deleted_shift_ids (incluso si era 'closed' o tenía openedAt)
+      const filteredCloudShifts = cloudShifts.filter(s => s && !deletedShiftSet.has(String(s.id)));
 
-      // Merge: start from cloud, but if local version has richer metadata (non-empty driver/plate)
-      // and the cloud version is empty, prefer the local data to avoid losing unsaved state
       const mergedShifts = [...filteredCloudShifts];
 
-      const pendingLocalShifts = localExisting.filter(s => s && s._syncStatus === 'pending');
+      const pendingLocalShifts = localExisting.filter(s => s && s._syncStatus === 'pending' && !deletedShiftSet.has(String(s.id)));
       pendingLocalShifts.forEach(localS => {
         const cloudIdx = mergedShifts.findIndex(cs => cs.id === localS.id);
+        const pType = localS._pendingType || 'meta';
         if (cloudIdx !== -1) {
           const cloud = mergedShifts[cloudIdx];
-          // REGLA DE INTEGRIDAD: Si en la nube ya está CERRADO, nunca se revierte a 'open',
-          // pero sí se conservan los cambios pendientes de Chofer, Ayudante, Matrícula o Ruta.
-          const effectiveStatus = (cloud.status === 'closed') ? 'closed' : localS.status;
-          const effectiveClosedAt = (cloud.status === 'closed') ? (cloud.closedAt || localS.closedAt) : localS.closedAt;
-          mergedShifts[cloudIdx] = {
-            ...cloud,
-            ...localS,
-            status: effectiveStatus,
-            closedAt: effectiveClosedAt
-          };
-        } else {
-          mergedShifts.push(localS);
+          if (pType === 'reopen') {
+            mergedShifts[cloudIdx] = {
+              ...cloud,
+              ...localS,
+              status: 'open',
+              closedAt: null,
+              summary: null,
+              _syncStatus: 'pending',
+              _pendingType: 'reopen'
+            };
+          } else if (pType === 'close') {
+            if (cloud.status === 'closed') {
+              const { _syncStatus, _pendingType, ...cleanCloud } = { ...localS, ...cloud };
+              mergedShifts[cloudIdx] = cleanCloud;
+            } else {
+              mergedShifts[cloudIdx] = { ...cloud, ...localS, _syncStatus: 'pending', _pendingType: 'close' };
+            }
+          } else {
+            // Edición de metadatos pendiente: conservar SIEMPRE el status y closedAt de la nube (sin envenenar cola)
+            mergedShifts[cloudIdx] = {
+              ...cloud,
+              ...localS,
+              status: cloud.status,
+              closedAt: cloud.status === 'closed' ? cloud.closedAt : null,
+              summary: cloud.status === 'closed' ? (localS.summary || cloud.summary || null) : null,
+              _syncStatus: 'pending',
+              _pendingType: 'meta'
+            };
+          }
+        } else if (pType === 'reopen' || (pType === 'meta' && localS.status !== 'closed')) {
+          mergedShifts.push({ ...localS, _pendingType: pType });
         }
       });
 
       localExisting.forEach(localS => {
-        if (localS._syncStatus === 'pending') return; // ya protegido arriba
+        if (!localS || localS._syncStatus === 'pending' || deletedShiftSet.has(String(localS.id))) return;
         const cloudIdx = mergedShifts.findIndex(cs => cs.id === localS.id);
         if (cloudIdx !== -1) {
           const cloud = mergedShifts[cloudIdx];
           mergedShifts[cloudIdx] = {
             ...cloud,
-            // status y closedAt vienen de la nube (fuente de verdad)
             status: cloud.status,
-            closedAt: cloud.closedAt,
-            // metadata: preferir nube, fallback a local si la nube está vacía
+            closedAt: cloud.status === 'closed' ? cloud.closedAt : null,
             customDriver: cloud.customDriver || localS.customDriver || '',
             matricula: cloud.matricula || localS.matricula || '',
             helper: cloud.helper || localS.helper || '',
             helper2: cloud.helper2 || localS.helper2 || '',
             observations: cloud.observations || localS.observations || '',
             routeName: cloud.routeName || localS.routeName || '',
-            kms: cloud.kms || localS.kms || null,
-            startKms: cloud.startKms || localS.startKms || null,
-            endKms: cloud.endKms || localS.endKms || null,
-            summary: cloud.summary || localS.summary || null
+            kms: cloud.kms ?? localS.kms ?? null,
+            startKms: cloud.startKms ?? localS.startKms ?? null,
+            endKms: cloud.endKms ?? localS.endKms ?? null,
+            summary: cloud.status === 'closed' ? (cloud.summary || localS.summary || null) : null
           };
-        } else {
-          // Local shift not yet in cloud - keep it
-          mergedShifts.push(localS);
         }
+        // Nota v335: si localS NO está pending y ya NO existe en la nube, fue borrado en otro dispositivo -> NO conservarlo
       });
 
-      safeStorageSet('delivery_shifts', JSON.stringify(normalizeAndDeduplicateShifts(mergedShifts)));
+      // Aplicar escudo temporal de 45s para reaperturas/cierres locales recientes
+      const shieldedShifts = mergedShifts.map(s => {
+        const lock = getActiveShiftStatusLock(s.id);
+        if (lock && s.status !== lock.status) {
+          return {
+            ...s,
+            status: lock.status,
+            closedAt: lock.status === 'closed' ? (s.closedAt || lock.statusUpdatedAt) : null,
+            summary: lock.status === 'closed' ? s.summary : null
+          };
+        }
+        return s;
+      });
+
+      if (mySyncToken === activeSyncToken && isSaving === 0 && localWriteGeneration === startShiftWriteGen) {
+        safeStorageSet('delivery_shifts', JSON.stringify(normalizeAndDeduplicateShifts(shieldedShifts)));
+      }
     }
 
     if (settings && !errSettings) {
@@ -5195,30 +5641,70 @@ export function getShifts() {
   }
 }
 
-// Guardar turnos (solo sube a Supabase los turnos modificados para evitar sobreescrituras concurrentes)
-export async function saveShifts(shifts, targetShiftId = null) {
-  const normalizedShifts = normalizeAndDeduplicateShifts(shifts);
-  safeStorageSet('delivery_shifts', JSON.stringify(normalizedShifts));
+// Guardar turnos (v335: solo sube los turnos modificados; en modo 'meta' NUNCA pisa status ni resucita turnos borrados)
+export async function saveShifts(shifts, targetShiftId = null, options = {}) {
+  const statusIntent = options.statusIntent || 'meta'; // 'meta' | 'close' | 'reopen'
+  const normalizedInput = normalizeAndDeduplicateShifts(shifts);
+  bumpLocalWriteGeneration();
+
+  // Si se pasa targetShiftId, fusionar solo ese turno sobre localStorage fresco para no pisar otros cambios/rutas
+  if (targetShiftId) {
+    const cleanTargetId = String(targetShiftId).replace(/^ticket_shift_/, '');
+    const targetObj = normalizedInput.find(s => s && (s.id === cleanTargetId || s.id === targetShiftId));
+    if (targetObj) {
+      const currentStored = getShifts();
+      const idx = currentStored.findIndex(s => s && s.id === cleanTargetId);
+      const taggedTarget = {
+        ...targetObj,
+        id: cleanTargetId,
+        ...(targetObj._syncStatus === 'pending' ? { _pendingType: targetObj._pendingType || statusIntent } : {})
+      };
+      if (idx !== -1) currentStored[idx] = taggedTarget;
+      else currentStored.push(taggedTarget);
+      safeStorageSet('delivery_shifts', JSON.stringify(currentStored));
+    }
+  } else {
+    const tagged = normalizedInput.map(s => (
+      s && s._syncStatus === 'pending' ? { ...s, _pendingType: s._pendingType || statusIntent } : s
+    ));
+    safeStorageSet('delivery_shifts', JSON.stringify(tagged));
+  }
+
   if (supabase) {
     isSaving++; // contador, no booleano
     try {
-      // Filtrar únicamente los turnos que realmente se modificaron
+      const delShiftSet = getDeletedShiftIdsSet();
       let shiftsToUpload = [];
       if (targetShiftId) {
         const cleanTargetId = String(targetShiftId).replace(/^ticket_shift_/, '');
-        shiftsToUpload = normalizedShifts.filter(s => s && (s.id === cleanTargetId || s.id === targetShiftId));
+        shiftsToUpload = normalizedInput.filter(s => s && (s.id === cleanTargetId || s.id === targetShiftId));
       } else {
-        shiftsToUpload = normalizedShifts.filter(s => s && s._syncStatus === 'pending');
+        shiftsToUpload = normalizedInput.filter(s => s && s._syncStatus === 'pending');
       }
 
-      // Si no hay ningún turno modificado pendiente de subir, terminar sin sobreescribir la nube
+      if (statusIntent === 'meta') {
+        shiftsToUpload = shiftsToUpload.filter(s => !delShiftSet.has(String(s.id)));
+      }
+
       if (shiftsToUpload.length === 0) {
         return { success: true };
       }
 
-      // 1. Guardar PRIMERO la metadata (shift_meta_*) de los turnos modificados, fusionando con
-      // cualquier metadata existente en la nube para que cuando delivery_shifts cambie a 'closed',
-      // todos sus datos (chofer, ayudante, matrícula, ruta, kms, resumen) ya estén listos.
+      // En modo 'meta', leer primero el status actual en Supabase para JAMÁS sobrescribir open -> closed ni resucitar borrados
+      const remoteShiftMap = new Map();
+      if (statusIntent === 'meta') {
+        const ids = shiftsToUpload.map(s => s.id);
+        const { data: remoteRows, error: remoteErr } = await supabase
+          .from('delivery_shifts')
+          .select('id, status, opened_at, closed_at, created_by')
+          .in('id', ids);
+        if (remoteErr) {
+          console.error("Error reading remote shift status before meta save:", remoteErr);
+          return { success: false, error: remoteErr };
+        }
+        (remoteRows || []).forEach(r => remoteShiftMap.set(r.id, r));
+      }
+
       const metaKeysToFetch = shiftsToUpload.map(s => `shift_meta_${s.id}`);
       const existingMetaMap = new Map();
       if (metaKeysToFetch.length > 0) {
@@ -5238,7 +5724,28 @@ export async function saveShifts(shifts, targetShiftId = null) {
       }
 
       const mergedMetaById = new Map();
-      const metaRows = shiftsToUpload.map(s => {
+      const metaRows = [];
+      const basicShifts = [];
+      const effectiveStatusById = new Map();
+
+      for (const s of shiftsToUpload) {
+        const remote = remoteShiftMap.get(s.id);
+        // Si es edición de metadatos sobre un turno ya borrado en la nube que aquí figuraba cerrado, NO resucitar
+        if (statusIntent === 'meta' && !remote && s.status === 'closed') {
+          continue;
+        }
+
+        const effectiveStatus = statusIntent === 'meta'
+          ? (remote ? remote.status : 'open')
+          : s.status;
+        const effectiveClosedAt = statusIntent === 'meta'
+          ? (remote && remote.status === 'closed' ? remote.closed_at : null)
+          : (s.status === 'closed' ? (s.closedAt || new Date().toISOString()) : null);
+        const effectiveOpenedAt = remote?.opened_at || s.openedAt || (effectiveStatus === 'open' ? new Date().toISOString() : null);
+        const effectiveCreatedBy = remote?.created_by || s.createdBy || getCurrentActorLabel();
+
+        effectiveStatusById.set(s.id, { status: effectiveStatus, closedAt: effectiveClosedAt, openedAt: effectiveOpenedAt, createdBy: effectiveCreatedBy });
+
         const mKey = `shift_meta_${s.id}`;
         const prevMeta = existingMetaMap.get(mKey) || {};
         const isExplicitEdit = Boolean(s._explicitMetaEdit);
@@ -5252,78 +5759,89 @@ export async function saveShifts(shifts, targetShiftId = null) {
           helper2: pickField(s.helper2, prevMeta.helper2),
           matricula: pickField(s.matricula, prevMeta.matricula),
           customDriver: pickField(s.customDriver, prevMeta.customDriver),
-          observations: s.observations || prevMeta.observations || '',
+          observations: s.observations !== undefined && isExplicitEdit ? s.observations : (s.observations || prevMeta.observations || ''),
           routeName: pickField(s.routeName, prevMeta.routeName),
           kms: s.kms ?? prevMeta.kms ?? null,
           startKms: s.startKms ?? prevMeta.startKms ?? null,
           endKms: s.endKms ?? prevMeta.endKms ?? null,
-          summary: s.summary || prevMeta.summary || null
+          summary: effectiveStatus === 'closed' ? (s.summary || prevMeta.summary || null) : null,
+          ...(s.closedBy ? { closedBy: s.closedBy } : {}),
+          ...(s.statusUpdatedAt ? { statusUpdatedAt: s.statusUpdatedAt } : {})
         };
         mergedMetaById.set(s.id, mergedMetaObj);
-        return {
-          key: mKey,
-          value: JSON.stringify(mergedMetaObj)
-        };
-      });
+        metaRows.push({ key: mKey, value: JSON.stringify(mergedMetaObj) });
+
+        // En modo 'meta', solo tocar delivery_shifts si la fila aún NO existía en Supabase (creación nueva como 'open')
+        if (statusIntent !== 'meta' || !remote) {
+          basicShifts.push({
+            id: s.id,
+            furgo_id: s.furgoId,
+            date: s.date,
+            status: effectiveStatus,
+            opened_at: effectiveOpenedAt,
+            closed_at: effectiveClosedAt,
+            created_by: effectiveCreatedBy
+          });
+        }
+      }
+
       if (metaRows.length > 0) {
         const { error: metaErr } = await supabase.from('delivery_settings').upsert(metaRows);
         if (metaErr) {
           console.error("Error saving shift meta batch to Supabase:", metaErr);
+          return { success: false, error: metaErr };
         }
       }
 
-      // 2. Guardar la fila principal del turno en delivery_shifts (status, horas, etc.)
-      const basicShifts = shiftsToUpload.map(s => ({
-        id: s.id,
-        furgo_id: s.furgoId,
-        date: s.date,
-        status: s.status,
-        opened_at: s.openedAt || null,
-        closed_at: s.closedAt || null,
-        created_by: s.createdBy || 'admin'
-      }));
-      const { error } = await supabase.from('delivery_shifts').upsert(basicShifts);
-      if (error) {
-        console.error("Error saving basic shifts to Supabase:", error);
-        return { success: false, error };
+      if (basicShifts.length > 0) {
+        const { error } = statusIntent === 'meta'
+          ? await supabase.from('delivery_shifts').upsert(basicShifts, { onConflict: 'id', ignoreDuplicates: true })
+          : await supabase.from('delivery_shifts').upsert(basicShifts);
+        if (error) {
+          console.error("Error saving basic shifts to Supabase:", error);
+          return { success: false, error };
+        }
       }
 
-      // 3. Limpiar _syncStatus local y emitir los turnos completos para actualización instantánea en Calendario
-      if (!error) {
-        const uploadedFullShifts = shiftsToUpload.map(s => {
+      const uploadedFullShifts = shiftsToUpload
+        .filter(s => effectiveStatusById.has(s.id))
+        .map(s => {
           const m = mergedMetaById.get(s.id) || {};
-          const { _syncStatus, _explicitMetaEdit, ...cleanS } = s;
+          const eff = effectiveStatusById.get(s.id);
+          const { _syncStatus, _pendingType, _explicitMetaEdit, ...cleanS } = s;
           return {
             ...cleanS,
             ...m,
-            id: s.id
+            ...eff,
+            id: s.id,
+            ...(statusIntent === 'close' ? { _explicitClose: true } : {})
           };
         });
-        const uploadedById = new Map(uploadedFullShifts.map(s => [s.id, s]));
-        try {
-          const currentLocal = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
-          const updatedLocal = currentLocal.map(s => {
-            if (s && uploadedById.has(s.id)) {
-              return uploadedById.get(s.id);
-            }
-            return s;
-          });
-          safeStorageSet('delivery_shifts', JSON.stringify(updatedLocal));
-        } catch (e) {
-          console.error("Error clearing local shift sync status:", e);
-        }
+
+      const uploadedById = new Map(uploadedFullShifts.map(s => {
+        const { _explicitClose, ...forLocal } = s;
+        return [s.id, forLocal];
+      }));
+      try {
+        const currentLocal = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
+        const updatedLocal = currentLocal.map(s => (s && uploadedById.has(s.id) ? uploadedById.get(s.id) : s));
+        safeStorageSet('delivery_shifts', JSON.stringify(updatedLocal));
+      } catch (e) {
+        console.error("Error clearing local shift sync status:", e);
+      }
+      if (uploadedFullShifts.length > 0) {
         await broadcastRealtimeEvent('shifts_updated', {
           timestamp: Date.now(),
           shiftIds: uploadedFullShifts.map(s => s.id),
           shifts: uploadedFullShifts
         });
-        notifySync();
       }
+      notifySync();
     } catch (e) {
       console.error("Error saving shifts or meta to Supabase:", e);
       return { success: false, error: e };
     } finally {
-      isSaving = Math.max(0, isSaving - 1);
+      releaseSavingLock();
     }
   }
   return { success: true };
@@ -5379,10 +5897,13 @@ export async function saveShiftRoute(furgoId, date, routeName) {
 // importante (dispara el cálculo de nómina/kms), así que conviene saber de
 // verdad si llegó a la nube.
 export async function closeShift(furgoId, date, summary) {
+  const previousShiftsRaw = localStorage.getItem('delivery_shifts');
   const shifts = getShifts();
   const shiftId = `${furgoId}_${date}`;
   const existingIndex = shifts.findIndex(s => s.id === shiftId);
   const existingShift = existingIndex !== -1 ? shifts[existingIndex] : {};
+  const nowIso = new Date().toISOString();
+  const actor = getCurrentActorLabel();
 
   const helper = (summary && summary.helper !== undefined && summary.helper !== '' ? summary.helper : existingShift.helper) || '';
   const helper2 = (summary && summary.helper2 !== undefined && summary.helper2 !== '' ? summary.helper2 : existingShift.helper2) || '';
@@ -5396,7 +5917,9 @@ export async function closeShift(furgoId, date, summary) {
     date,
     status: 'closed',
     openedAt: existingShift.openedAt || null,
-    closedAt: new Date().toISOString(),
+    closedAt: nowIso,
+    closedBy: actor,
+    statusUpdatedAt: nowIso,
     routeName,
     helper,
     helper2,
@@ -5407,8 +5930,9 @@ export async function closeShift(furgoId, date, summary) {
     endKms: summary ? summary.endKms : null,
     observations: summary ? summary.observations : '',
     summary: summary ? { ...summary, routeName } : summary,
-    createdBy: existingShift.createdBy || 'admin',
-    _syncStatus: 'pending'
+    createdBy: existingShift.createdBy || actor,
+    _syncStatus: 'pending',
+    _pendingType: 'close'
   };
 
   if (existingIndex !== -1) {
@@ -5417,8 +5941,26 @@ export async function closeShift(furgoId, date, summary) {
     shifts.push(newShift);
   }
 
-  const result = await saveShifts(shifts, shiftId);
-  return { ...(result || {}), shift: newShift };
+  // Si antes estuvo borrado, limpiar el tombstone antes de cerrarlo
+  await unregisterDeletedShiftIds([shiftId, `ticket_shift_${shiftId}`], true);
+  setShiftStatusLock(shiftId, 'closed', nowIso);
+
+  const result = await saveShifts(shifts, shiftId, { statusIntent: 'close' });
+  if (!result || result.success === false) {
+    // v335: si falló el cierre en la nube, revertir solo este turno en localStorage para NO dejar un cierre «bomba de relojería» pendiente
+    clearShiftStatusLock(shiftId);
+    bumpLocalWriteGeneration();
+    try {
+      const currentStored = getShifts().filter(s => s && s.id !== shiftId);
+      if (existingIndex !== -1) currentStored.push(existingShift);
+      safeStorageSet('delivery_shifts', JSON.stringify(currentStored));
+    } catch (_) {
+      safeStorageSet('delivery_shifts', previousShiftsRaw !== null ? previousShiftsRaw : '[]');
+    }
+    notifySync();
+    return { ...(result || { success: false }), shift: existingIndex !== -1 ? existingShift : null };
+  }
+  return { ...result, shift: newShift };
 }
 
 // Guardar turno planificado (fecha, chofer, ayudante, matricula y chofer personalizado)
@@ -5464,36 +6006,36 @@ export async function savePlannedShift(furgoId, date, helper, matricula, customD
 // remoto fallaba o llegaba tarde. Ahora registra el borrado igual que los tickets
 // y devuelve {success, error} en vez de ser fire-and-forget.
 export async function deletePlannedShift(furgoId, date) {
-  const shifts = getShifts();
   const shiftId = `${furgoId}_${date}`;
-  const filtered = shifts.filter(s => s.id !== shiftId);
-  safeStorageSet('delivery_shifts', JSON.stringify(filtered));
+  const legacyId = `ticket_shift_${shiftId}`;
+  bumpLocalWriteGeneration();
+  clearShiftStatusLock(shiftId);
 
-  try {
-    const deletedIds = JSON.parse(localStorage.getItem('delivery_deleted_shifts')) || [];
-    deletedIds.push(shiftId);
-    safeStorageSet('delivery_deleted_shifts', JSON.stringify(deletedIds));
-  } catch (e) {}
+  const shifts = getShifts();
+  const filtered = shifts.filter(s => s && s.id !== shiftId && s.id !== legacyId);
+  safeStorageSet('delivery_shifts', JSON.stringify(filtered));
+  await registerDeletedShiftIds([shiftId, legacyId], true);
 
   if (supabase) {
-    const { error } = await secureDelete('delivery_shifts', [shiftId]);
-    if (error) {
-      console.error("Error deleting planned shift from Supabase:", error);
-      return { success: false, error };
-    }
-    secureDelete('delivery_settings', [`shift_meta_${shiftId}`]).then(({ error: metaErr }) => {
-      if (metaErr) console.error("Error deleting shift meta from Supabase:", metaErr);
-    });
+    isSaving++;
     try {
-      const deletedIds = JSON.parse(localStorage.getItem('delivery_deleted_shifts')) || [];
-      safeStorageSet('delivery_deleted_shifts', JSON.stringify(deletedIds.filter(id => id !== shiftId)));
-    } catch (e) {}
-    await broadcastRealtimeEvent('shifts_updated', {
-      timestamp: Date.now(),
-      shiftIds: [shiftId],
-      deletedShiftIds: [shiftId]
-    });
-    notifySync();
+      const { error } = await secureDelete('delivery_shifts', [shiftId, legacyId]);
+      if (error) {
+        console.error("Error deleting planned shift from Supabase:", error);
+        return { success: false, error };
+      }
+      await secureDelete('delivery_settings', [`shift_meta_${shiftId}`, `shift_meta_${legacyId}`]).catch(metaErr => {
+        console.error("Error deleting shift meta from Supabase:", metaErr);
+      });
+      await broadcastRealtimeEvent('shifts_updated', {
+        timestamp: Date.now(),
+        shiftIds: [shiftId],
+        deletedShiftIds: [shiftId, legacyId]
+      });
+      notifySync();
+    } finally {
+      releaseSavingLock();
+    }
   }
   return { success: true };
 }
@@ -5503,26 +6045,37 @@ export async function deletePlannedShift(furgoId, date) {
 // refrescaba la pantalla a un tiempo fijo (100ms) asumiendo que ya había terminado,
 // lo que con una red lenta podía seguir mostrando "Cerrado" pese al aviso de éxito.
 export async function reopenShift(furgoId, date) {
+  const shiftId = `${furgoId}_${date}`;
+  const legacyId = `ticket_shift_${shiftId}`;
+  const nowIso = new Date().toISOString();
+  const actor = getCurrentActorLabel();
+
+  bumpLocalWriteGeneration();
+  setShiftStatusLock(shiftId, 'open', nowIso);
+
   let rawShifts = [];
   try {
     rawShifts = JSON.parse(localStorage.getItem('delivery_shifts')) || [];
   } catch (e) {}
-  const shiftId = `${furgoId}_${date}`;
   let existingShift = null;
   let foundAny = false;
 
   const updatedShifts = rawShifts.map(s => {
-    if (s && ((s.furgoId === furgoId && s.date === date) || s.id === shiftId || s.id === `ticket_shift_${shiftId}`)) {
+    if (s && ((s.furgoId === furgoId && s.date === date) || s.id === shiftId || s.id === legacyId)) {
       foundAny = true;
       existingShift = existingShift || s;
+      const { _syncStatus, _pendingType, ...rest } = s;
       return {
-        ...s,
+        ...rest,
         id: shiftId,
         furgoId,
         date,
         status: 'open',
         closedAt: null,
         closed_at: null,
+        reopenedBy: actor,
+        reopenedAt: nowIso,
+        statusUpdatedAt: nowIso,
         summary: null
       };
     }
@@ -5535,19 +6088,40 @@ export async function reopenShift(furgoId, date) {
       furgoId,
       date,
       status: 'open',
-      openedAt: new Date().toISOString(),
+      openedAt: nowIso,
       closedAt: null,
-      createdBy: 'admin'
+      reopenedBy: actor,
+      reopenedAt: nowIso,
+      statusUpdatedAt: nowIso,
+      summary: null,
+      createdBy: actor
     });
   }
 
   const normalized = normalizeAndDeduplicateShifts(updatedShifts);
   safeStorageSet('delivery_shifts', JSON.stringify(normalized));
 
-  if (supabase) {
+  const markReopenPendingLocal = () => {
     try {
-      // Upsert completo con todos los campos para satisfacer políticas RLS
-      // ON CONFLICT (id) DO UPDATE garantiza que closed_at se pone a NULL
+      const latest = normalizeAndDeduplicateShifts(JSON.parse(localStorage.getItem('delivery_shifts')) || []);
+      const marked = latest.map(s => s && s.id === shiftId
+        ? { ...s, status: 'open', closedAt: null, summary: null, reopenedBy: actor, reopenedAt: nowIso, statusUpdatedAt: nowIso, _syncStatus: 'pending', _pendingType: 'reopen' }
+        : s);
+      safeStorageSet('delivery_shifts', JSON.stringify(marked));
+    } catch (_) {}
+  };
+
+  if (supabase) {
+    isSaving++;
+    try {
+      // Quitar cualquier tombstone previo de este turno
+      await unregisterDeletedShiftIds([shiftId, legacyId], true);
+      // Limpiar posible fila duplicada legacy ticket_shift_*
+      secureDelete('delivery_shifts', [legacyId]).catch(() => {});
+
+      const openedAtVal = existingShift?.openedAt || nowIso;
+      const createdByVal = existingShift?.createdBy || actor;
+
       const { error } = await supabase
         .from('delivery_shifts')
         .upsert({
@@ -5556,53 +6130,58 @@ export async function reopenShift(furgoId, date) {
           date: date,
           status: 'open',
           closed_at: null,
-          opened_at: existingShift?.openedAt || null,
-          created_by: existingShift?.createdBy || 'admin'
+          opened_at: openedAtVal,
+          created_by: createdByVal
         }, { onConflict: 'id', ignoreDuplicates: false });
 
       if (error) {
         console.error("Error reopening shift in Supabase:", error);
-        const marked = normalized.map(s => s.id === shiftId ? { ...s, _syncStatus: 'pending' } : s);
-        safeStorageSet('delivery_shifts', JSON.stringify(marked));
+        markReopenPendingLocal();
         return { success: false, error };
       }
 
-      // Actualizar también shift_meta en delivery_settings limpiando summary
+      // Leer shift_meta existente para preservar todos los campos y limpiar solo summary + anotar trazabilidad
+      let prevMeta = {};
+      try {
+        const { data: metaRow } = await supabase.from('delivery_settings').select('value').eq('key', `shift_meta_${shiftId}`).maybeSingle();
+        if (metaRow && metaRow.value) prevMeta = JSON.parse(metaRow.value);
+      } catch (_) {}
+
       const currentReopened = normalized.find(s => s.id === shiftId) || existingShift || {};
-      await supabase.from('delivery_settings').upsert({
+      const mergedMeta = {
+        ...prevMeta,
+        helper: currentReopened.helper || prevMeta.helper || '',
+        helper2: currentReopened.helper2 || prevMeta.helper2 || '',
+        matricula: currentReopened.matricula || prevMeta.matricula || '',
+        customDriver: currentReopened.customDriver || prevMeta.customDriver || '',
+        observations: currentReopened.observations || prevMeta.observations || '',
+        routeName: currentReopened.routeName || prevMeta.routeName || '',
+        kms: currentReopened.kms ?? prevMeta.kms ?? null,
+        startKms: currentReopened.startKms ?? prevMeta.startKms ?? null,
+        endKms: currentReopened.endKms ?? prevMeta.endKms ?? null,
+        summary: null,
+        reopenedBy: actor,
+        reopenedAt: nowIso,
+        statusUpdatedAt: nowIso
+      };
+
+      const { error: metaErr } = await supabase.from('delivery_settings').upsert({
         key: `shift_meta_${shiftId}`,
-        value: JSON.stringify({
-          helper: currentReopened.helper || '',
-          helper2: currentReopened.helper2 || '',
-          matricula: currentReopened.matricula || '',
-          customDriver: currentReopened.customDriver || '',
-          observations: currentReopened.observations || '',
-          routeName: currentReopened.routeName || '',
-          kms: currentReopened.kms || null,
-          startKms: currentReopened.startKms || null,
-          endKms: currentReopened.endKms || null,
-          summary: null
-        })
+        value: JSON.stringify(mergedMeta)
       });
+      if (metaErr) {
+        console.warn("Aviso actualizando shift_meta al reabrir turno:", metaErr);
+      }
 
       const reopenedShiftPayload = {
         id: shiftId,
         furgoId,
         date,
         status: 'open',
-        openedAt: existingShift?.openedAt || null,
+        openedAt: openedAtVal,
         closedAt: null,
-        createdBy: existingShift?.createdBy || 'admin',
-        helper: currentReopened.helper || '',
-        helper2: currentReopened.helper2 || '',
-        matricula: currentReopened.matricula || '',
-        customDriver: currentReopened.customDriver || '',
-        observations: currentReopened.observations || '',
-        routeName: currentReopened.routeName || '',
-        kms: currentReopened.kms ?? null,
-        startKms: currentReopened.startKms ?? null,
-        endKms: currentReopened.endKms ?? null,
-        summary: null
+        createdBy: createdByVal,
+        ...mergedMeta
       };
 
       await broadcastRealtimeEvent('shifts_updated', {
@@ -5614,7 +6193,10 @@ export async function reopenShift(furgoId, date) {
       notifySync();
     } catch (e) {
       console.error("Exception reopening shift in Supabase:", e);
+      markReopenPendingLocal();
       return { success: false, error: e };
+    } finally {
+      releaseSavingLock();
     }
   }
   return { success: true };
@@ -7441,10 +8023,10 @@ export async function saveDriverShiftMeta(shiftId, furgoId, date, customDriver, 
       ...(kms !== undefined ? { kms } : {}),
       ...(startKms !== undefined ? { startKms } : {}),
       ...(endKms !== undefined ? { endKms } : {}),
-      _syncStatus: 'pending'
+      _syncStatus: 'pending',
+      _pendingType: localShifts[idx]._pendingType === 'reopen' ? 'reopen' : 'meta'
     };
   } else {
-    // Create new shift entry if doesn't exist
     localShifts.push({
       id: canonicalShiftId,
       furgoId,
@@ -7458,33 +8040,46 @@ export async function saveDriverShiftMeta(shiftId, furgoId, date, customDriver, 
       helper2: helper2 !== undefined ? helper2 : '',
       observations: '',
       routeName: routeName !== undefined ? routeName : '',
-      createdBy: 'driver',
+      createdBy: getCurrentActorLabel(),
       ...(kms !== undefined ? { kms } : {}),
       ...(startKms !== undefined ? { startKms } : {}),
       ...(endKms !== undefined ? { endKms } : {}),
-      _syncStatus: 'pending'
+      _syncStatus: 'pending',
+      _pendingType: 'meta'
     });
   }
+  bumpLocalWriteGeneration();
   safeStorageSet('delivery_shifts', JSON.stringify(localShifts));
 
-  // 2. Save to Supabase directly (con bloqueo isSaving para impedir que syncFromCloud pise el cambio en vuelo)
+  // 2. Save to Supabase directly (v335: NUNCA forzar 'closed' desde caché local; el status lo manda la nube)
   if (supabase) {
     isSaving++;
     try {
       const currentShift = localShifts.find(s => s.id === canonicalShiftId);
-      // Evitar sobreescribir el status si el turno ya fue cerrado en la nube o localmente
-      const { data: existingShiftRow } = await supabase
+      const delShiftSet = getDeletedShiftIdsSet();
+      const { data: existingShiftRow, error: existingShiftErr } = await supabase
         .from('delivery_shifts')
-        .select('status, closed_at, opened_at')
+        .select('status, closed_at, opened_at, created_by')
         .eq('id', canonicalShiftId)
         .maybeSingle();
 
-      const isClosed = (existingShiftRow?.status === 'closed') || (currentShift?.status === 'closed');
-      const closedAt = isClosed ? (existingShiftRow?.closed_at || currentShift?.closedAt || new Date().toISOString()) : null;
-      const openedAt = existingShiftRow?.opened_at || currentShift?.openedAt || new Date().toISOString();
+      if (existingShiftErr) {
+        console.error('saveDriverShiftMeta: error reading remote shift status:', existingShiftErr);
+        return localShifts;
+      }
 
-      // 1. Obtener y actualizar primero shift_meta para que cuando se notifique el cambio
-      // ya estén en la nube todos los metadatos del turno (chofer, ayudante, matrícula, ruta, kms)
+      // Si el turno ya NO existe en la nube y aquí figuraba cerrado (o borrado), NO resucitarlo
+      if (!existingShiftRow && (currentShift?.status === 'closed' || delShiftSet.has(canonicalShiftId))) {
+        const cleaned = localShifts.filter(s => s && s.id !== canonicalShiftId);
+        safeStorageSet('delivery_shifts', JSON.stringify(cleaned));
+        return cleaned;
+      }
+
+      const isClosed = existingShiftRow ? (existingShiftRow.status === 'closed') : false;
+      const closedAt = isClosed ? (existingShiftRow?.closed_at || new Date().toISOString()) : null;
+      const openedAt = existingShiftRow?.opened_at || currentShift?.openedAt || new Date().toISOString();
+      const createdBy = existingShiftRow?.created_by || currentShift?.createdBy || getCurrentActorLabel();
+
       const { data: existingMeta } = await supabase
         .from('delivery_settings')
         .select('value')
@@ -7505,7 +8100,8 @@ export async function saveDriverShiftMeta(shiftId, furgoId, date, customDriver, 
         ...(routeName !== undefined ? { routeName } : {}),
         ...(kms !== undefined ? { kms } : {}),
         ...(startKms !== undefined ? { startKms } : {}),
-        ...(endKms !== undefined ? { endKms } : {})
+        ...(endKms !== undefined ? { endKms } : {}),
+        ...(isClosed ? {} : { summary: null })
       };
 
       const { error: metaErr } = await supabase.from('delivery_settings').upsert([{
@@ -7514,17 +8110,22 @@ export async function saveDriverShiftMeta(shiftId, furgoId, date, customDriver, 
       }]);
       if (metaErr) console.error('saveDriverShiftMeta: error upserting shift meta:', metaErr);
 
-      // 2. Guardar la fila básica en delivery_shifts
-      const { error: shiftErr } = await supabase.from('delivery_shifts').upsert([{
-        id: canonicalShiftId,
-        furgo_id: furgoId,
-        date,
-        status: isClosed ? 'closed' : 'open',
-        opened_at: openedAt,
-        closed_at: closedAt,
-        created_by: currentShift?.createdBy || 'driver'
-      }]);
-      if (shiftErr) console.error('saveDriverShiftMeta: error upserting shift row:', shiftErr);
+      // Solo insertar en delivery_shifts si la fila aún NO existía (jamás tocar status de una fila existente)
+      let shiftErr = null;
+      if (!existingShiftRow) {
+        await unregisterDeletedShiftIds([canonicalShiftId, `ticket_shift_${canonicalShiftId}`], true);
+        const res = await supabase.from('delivery_shifts').upsert([{
+          id: canonicalShiftId,
+          furgo_id: furgoId,
+          date,
+          status: 'open',
+          opened_at: openedAt,
+          closed_at: null,
+          created_by: createdBy
+        }], { onConflict: 'id', ignoreDuplicates: true });
+        shiftErr = res.error || null;
+        if (shiftErr) console.error('saveDriverShiftMeta: error upserting new shift row:', shiftErr);
+      }
 
       const fullSavedShift = {
         ...(currentShift || {}),
@@ -7535,19 +8136,15 @@ export async function saveDriverShiftMeta(shiftId, furgoId, date, customDriver, 
         status: isClosed ? 'closed' : 'open',
         openedAt,
         closedAt,
-        createdBy: currentShift?.createdBy || 'driver'
+        createdBy
       };
       delete fullSavedShift._syncStatus;
+      delete fullSavedShift._pendingType;
 
       if (!shiftErr && !metaErr) {
         try {
           const latestLocal = normalizeAndDeduplicateShifts(JSON.parse(localStorage.getItem('delivery_shifts')) || []);
-          const cleaned = latestLocal.map(s => {
-            if (s && s.id === canonicalShiftId) {
-              return fullSavedShift;
-            }
-            return s;
-          });
+          const cleaned = latestLocal.map(s => (s && s.id === canonicalShiftId ? fullSavedShift : s));
           localShifts = cleaned;
           safeStorageSet('delivery_shifts', JSON.stringify(cleaned));
         } catch (_) {}
@@ -7562,7 +8159,7 @@ export async function saveDriverShiftMeta(shiftId, furgoId, date, customDriver, 
     } catch (e) {
       console.error('saveDriverShiftMeta: unexpected error:', e);
     } finally {
-      isSaving = Math.max(0, isSaving - 1);
+      releaseSavingLock();
     }
   }
 
